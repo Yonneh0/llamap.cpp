@@ -257,10 +257,16 @@ Consistent with §6.1: narrower wins at depth. Adaptive inherits this via the fl
 
 ## 7. Negative results & rejected ideas (measured, do not retry as-is)
 
-### 7.1 q4_0 KV cache — slower at depth
-47.8 t/s vs 59.2 t/s (q8_0) at 144K on this V100. Unfused low-bit KV reads pay
-dequantization the attention kernel cannot amortize on sm_70. Staged variant
-`q4kv.service` kept only as a monument; do not ship.
+### 7.1 q4_0 KV cache — slower at all depths; SealKV-style codecs closed
+Measured 2026-12-09 on this V100: 47.8 vs 59.2 t/s (q8_0) at ~144K, and
+69.3/70.5/71.3 vs 97.4/97.5/96.9 t/s on the 256-gen greedy probe at short
+context. The low-bit path is fused, not naive: templated fattn-vec q4_0 cases
+exist for D=64/128/256 with the K-side dequant fused into the QK dot
+(`fattn-common.cuh:953`) and on-the-fly V dequant (`:977`). The loss on sm_70
+is ALU-bound 4-bit unpack against V100's ample bandwidth — q8_0 wins in both
+context regimes. A true SealKV-style trellis codec would be a new kernel family
+plus a re-quantization pipeline with no evidence it wins on Volta; not pursued.
+Staged variant `q4kv.service` kept as a monument only; do not ship.
 
 ### 7.2 Wide static blocks on mixed traffic
 n_max=7 was the reported 40 t/s real-workload pain point. Adaptive replaces it.
@@ -292,10 +298,34 @@ Controlled A/B, same 256-gen greedy probe, 2 runs each, same server state:
 Graphs are worth ~3% here, and that value is already captured. The remaining
 idea — fusing draft+verify into one graph — is bounded by one launch overhead
 per ~20 ms speculative round (<1%) and requires cross-model graph surgery;
-closed as not worth it. (`GGML_CUDA_GRAPH_OPT=1`, a graph-level stream/fusion
-opt-in at `ggml-cuda.cu:3659`, exists but was not pursued given the bound.)
+closed as not worth it. `GGML_CUDA_GRAPH_OPT=1` (graph-level stream/fusion
+opt-in, `ggml-cuda.cu:3659`) was A/B-tested anyway: 96.4/96.7/96.9 vs
+97.4/97.5/96.9 t/s baseline — no effect on this workload; remains off.
 
-### 7.5 Not yet attempted (ranked candidates for future work)
+### 7.5 Suffix/ngram self-speculative drafters — measured, rejected
+The tree ships 13 speculative types including the ngram family (keys-only
+self-speculation, suffix/prompt-lookup style). Measured 2026-12-09 on the
+reference probe:
+- `ngram-cache` alone (no DFlash): 58.9 / 51.5 t/s, acceptance 1.29–2.66 —
+  barely above the 40.8 t/s no-spec baseline.
+- `draft-dflash2` + `ngram-cache` combined: 78.5 / 58.2 t/s — a regression vs
+  DFlash2 alone (97); logs show only `draft-dflash2` registered; the
+  regression's root cause was not investigated because the recommendation is
+  unchanged either way.
+Conclusion: fresh-prose/agentic workloads starve ngram drafters; DFlash2 stays
+the sole drafter. Do not stack.
+
+### 7.6 sm_70 tuning-surface inventory (V100 kernel-tuning assessment)
+Surfaces scanned and dispositioned: MMQ/cuBLAS GEMM paths — arch-gated, no
+tunable precision on Volta (§7.3); KV-cache quantization types — q8_0 optimal
+on this hardware (§7.1); CUDA-graph path — active by default, ~3% measured
+worth, `GGML_CUDA_GRAPH_OPT` no-effect (§7.4); flash-attention kernel choice —
+decode vec kernels are live on Volta (`fattn.cu:306`), MLA/beam variants are
+not this arch's path; spec width — covered by the adaptive change (§4).
+Residual V100 headroom is <1% and architectural (draft+verify graph fusion),
+not knob-shaped. Assessment closed.
+
+### 7.7 Not yet attempted (ranked candidates for future work)
 1. PR #33537 (slice output rows in draft graphs): −86% draft compute buffer,
    identical outputs — memory win, low priority on 32 GiB.
 
@@ -329,7 +359,7 @@ cross-platform prediction.
 1. DFlash2 support PR (basis of `dflash2-qwen4`, rebased): https://github.com/ggml-org/llama.cpp/pull/33695
 2. Adaptive draft-length request for the DFlash family (independent convergence, field data cited in §4): https://github.com/ggml-org/llama.cpp/issues/34109
 3. Earlier adaptive-width discussion (MTP): https://github.com/ggml-org/llama.cpp/discussions/23738
-4. Draft-graph buffer-size PR (future candidate, §7.5): https://github.com/ggml-org/llama.cpp/pull/33537
+4. Draft-graph buffer-size PR (future candidate, §7.7): https://github.com/ggml-org/llama.cpp/pull/33537
 5. "seppia" — internal reference inference stack (not public). Source of the three
    technique families backported/adapted here: graph-captured speculative rounds
    (verified already in place upstream on this hardware, §7.4), confidence- and

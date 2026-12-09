@@ -358,6 +358,8 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
+    bool adaptive = false; // adapt the draft block width to the recently observed acceptance length
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;

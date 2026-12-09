@@ -785,6 +785,28 @@ struct server_slot {
         const double t_prompt_total = stats.t_prompt_ms();
         const double t_gen_total    = stats.t_gen_ms();
 
+        // one-line per-request summary, seppia [seppia:perf] style (backport target: UM780)
+        {
+            std::string spec_part;
+            if (stats.n_draft_verif_steps > 0) {
+                const double al = 1.0 + (double) stats.n_draft_accepted / (double) stats.n_draft_verif_steps;
+                spec_part = string_format(" | spec acc=%.2f (%llu/%llu drafted, %llu rounds)",
+                        al,
+                        (unsigned long long) stats.n_draft_accepted,
+                        (unsigned long long) stats.n_draft_tokens,
+                        (unsigned long long) stats.n_draft_verif_steps);
+            }
+            SLT_INF(*this,
+                    "[perf] prompt=%llu (+%llu cached) prefill=%.1f t/s | gen=%llu decode=%.1f t/s%s | total=%.1f ms",
+                    (unsigned long long) stats.n_prompt_processed,
+                    (unsigned long long) stats.n_prompt_cached,
+                    stats.n_prompt_tps(),
+                    (unsigned long long) stats.n_gen,
+                    stats.n_gen_tps(),
+                    spec_part.c_str(),
+                    t_prompt_total + t_gen_total);
+        }
+
         const double t_prompt        = stats.t_prompt_per_token_ms();
         const double n_prompt_second = stats.n_prompt_tps();
 

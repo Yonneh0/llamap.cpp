@@ -194,6 +194,30 @@ struct common_speculative_impl {
 
     std::vector<size_t> n_acc_tokens_per_pos; // number of tokens accepted per draft position.
 
+    // adaptive draft width (backport of the seppia-style confidence-gated verify width):
+    // EMA of accepted draft tokens per verification round, fed by common_speculative_accept().
+    bool   adaptive    = false;
+    double acc_len_ema = -1.0;
+
+    void note_acceptance(uint16_t n_accepted) {
+        if (!adaptive) {
+            return;
+        }
+        const double v = (double) n_accepted;
+        acc_len_ema = acc_len_ema < 0.0 ? v : 0.75 * acc_len_ema + 0.25 * v;
+    }
+
+    // draft one token beyond the recent mean acceptance, clamped to [max(n_min, 1), n_max];
+    // falls back to the static width until the first acceptance observation
+    int32_t adaptive_n_draft(int32_t n_min, int32_t n_max) const {
+        if (!adaptive || acc_len_ema < 0.0) {
+            return n_max;
+        }
+        const int32_t target = (int32_t) (acc_len_ema + 1.5);
+        const int32_t lo     = std::max(n_min, 1);
+        return std::min(std::max(target, lo), n_max);
+    }
+
     // TODO: track performance of most recent calls
     const bool gen_perf = true; // whether to generate performance stats.
 
@@ -1699,6 +1723,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
 
+        adaptive = params.draft.adaptive;
+        if (adaptive) {
+            SPC_INF("%s: adaptive draft width enabled: width = clamp(round(accepted_ema + 1), n_min, n_max), n_max=%d\n",
+                    __func__, params.draft.n_max);
+        }
+
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
             /* .n_draft_max      = */ block_size - 1,
@@ -1737,7 +1767,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = adaptive_n_draft(params.n_min, params.n_max);
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -3732,6 +3762,8 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
             impl->n_acc_drafts++;
             impl->n_acc_tokens += n_accepted;
         }
+
+        impl->note_acceptance(n_accepted);
 
         impl->accept(seq_id, n_accepted, false);
         impl->n_call_accept++;

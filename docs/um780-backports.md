@@ -12,14 +12,20 @@ methodology in §5, on the dates shown. No numbers are extrapolated.
 
 | Metric (V100 + Qwen4-35B-A3B UD-Q4_K_XL + DFlash2 Q4_K_M drafter) | static n_max=3 | static n_max=7 | **adaptive (shipped)** |
 |---|---|---|---|
-| Essay decode, 3.6K prompt → 1024 gen | 85–92 t/s | 62–70 t/s | **90.4–93.1 t/s** |
-| Math domain (~192 gen) | ~161–182 t/s | ~219 t/s | **215.7 t/s (AL 6.56)** |
-| Prose domain (~192 gen) | ~104 t/s | ~96 t/s | **103.5 t/s** |
+| Essay decode, 3.6K prompt → 1024 gen | 85–92 t/s | 62–70 t/s | **88.8–93.1 t/s** |
+| Math (~192 gen) | 171.4 t/s (AL 3.85) | **240.7 t/s (AL 7.52)** | 215.7 t/s (AL 6.56) |
+| Prose (~192 gen) | 102.7 t/s | 78.0 t/s | **103.5 t/s** |
+| Code (~192 gen) | 130.4 t/s | **146.6 t/s** | 125.4–145.0 t/s (2 runs) |
 | Real-workload pain point (mixed traffic, n_max=7 era) | — | 40 t/s reported by user | width now follows acceptance per content |
 
 Adaptive width = EMA-gated draft block, `--spec-draft-adaptive`, recommended with
-`--spec-draft-n-max 7 --spec-draft-n-min 3`. Quality gates (needle retrieval,
-agentic tool-call parity) unchanged. Details §3–§6.
+`--spec-draft-n-max 7 --spec-draft-n-min 3`. The trade is explicit: it gives up
+~10% of the static-n7 math peak (EMA convergence from preceding low-acceptance
+traffic) to erase the static-n7 prose collapse (78.0 → 103.5 t/s). For mixed
+traffic — the actual failure mode (40 t/s reported under static n_max=7) — that
+is the right trade; for pure-math workloads static n_max=7 remains king. Quality
+gates (needle retrieval, agentic tool-call parity) pass on all three configs.
+Details §3–§6.
 
 ---
 
@@ -111,8 +117,11 @@ fields (`n_prompt_processed`, `n_gen`, `n_draft_tokens`, `n_draft_accepted`,
 [perf] prompt=47 (+13 cached) prefill=237.4 t/s | gen=184 decode=169.0 t/s | spec acc=3.81 (135/144 drafted, 48 rounds) | total=1281.0 ms
 ```
 
-**Verified zero overhead:** 88.9 t/s decode with the line present vs 88.9 t/s
-without (same variant, back-to-back 1024-gen runs).
+**Overhead:** structurally zero — the line is emitted inside `print_timings()`
+after generation completes; nothing was added to the decode hot path. Observed
+88.9 t/s on the telemetry build, inside the 85–92 t/s band measured on the
+pre-telemetry static-n3 build. (No isolated A/B was run; the structural
+argument is the guarantee.)
 
 **Why:** per-request A/B without external tooling; the `drafted/rounds` figure is
 what made the adaptive-width tuning in §4 measurable (7.0 drafted/round static →
@@ -153,7 +162,8 @@ this change sizes the *block*, p_min trims *within* the block.
   DFlash family, with matching field data: at `--spec-draft-n-max 7` on an M5 Pro,
   Qwen4-35B-A3B prose ran *slower than without speculation* (227/1981 drafted
   tokens accepted, mean accepted length 1.8). Their local prototype reports prose
-  43→53 and ~62 t/s; ours: 40→90+ t/s on different hardware.
+  43→53 and ~62 t/s; ours, on different hardware/quant/sampling: prose domain
+  78.0 → 103.5 t/s and essay decode 62–70 → 88.8–93.1 t/s vs static n_max=7.
 - A contributor comment on that issue describes the same direction (moving average
   of accepted lengths + per-token confidence, planned integration with "ANS").
   If/when that lands upstream, this branch rebases onto it.
@@ -175,6 +185,11 @@ this change sizes the *block*, p_min trims *within* the block.
   at ~144K context (single confirmation runs only, per protocol).
 - All numbers: this machine, §2 stack, production sampling (§2 service line),
   server warm (model resident), single client.
+- Static-baseline cells in §6.3 (n3/n7) were measured 2026-12-09 on the **same
+  binary** as the adaptive runs (service variants without
+  `--spec-draft-adaptive`), single run per config; the code domain showed ±15%
+  run-to-run spread across repeated adaptive runs. §6.1 sweep numbers predate
+  the two backport commits (same tree; flag-off behavior is identical).
 
 ---
 
@@ -198,20 +213,23 @@ Monotonic decay past 3: per-position live acceptance under n_max=7 was
 |---|---|---|
 | static n=3 | 88.9 | 2.08 |
 | adaptive, floor unset | 87.7 / 81.9 | 1.81 / 1.66 |
-| **adaptive + `n_min 3` (shipped)** | **93.1 / 90.4** | **2.21 / 2.11** |
+| **adaptive + `n_min 3` (shipped)** | **93.1 / 90.4 / 88.8** | **2.21 / 2.11 / 2.10** |
 
 Drafted-per-round collapsed 7.0 → 1.6–1.8 on prose automatically (server `[perf]`
 lines), while domain runs held 6+ on math.
 
-### 6.3 Quality-gate domains (~192 gen each, adaptive+floor build)
+### 6.3 Quality-gate domains (~192 gen each) — all three configs, 2026-12-09, same binary
 
-| Domain | static n=3 | static n=7 | **adaptive (shipped)** | AL (adaptive) |
-|---|---|---|---|---|
-| math | ~161–182 | ~219 | **215.7** | 6.56 |
-| code | ~147 | — | 125.4–145.0 (run-to-run, EMA carryover from preceding math domain) | 3.0–3.9 |
-| prose | ~104 | ~96 | **103.5** | 2.39 |
+| Domain | static n=3 | static n=7 | **adaptive (shipped)** |
+|---|---|---|---|
+| math | 171.4 t/s (AL 3.85) | **240.7 t/s (AL 7.52)** | 215.7 t/s (AL 6.56) |
+| code | 130.4 t/s (AL 2.94) | **146.6 t/s (AL 4.55)** | 125.4–145.0 t/s (2 runs, AL 3.0–3.9) |
+| prose | 102.7 t/s (AL 2.30) | 78.0 t/s (AL 2.38, acc 0.20) | **103.5 t/s (AL 2.39)** |
 
-Needle q25/q75: **PASS**. Agentic parity: **PASS**. (Same build, same run.)
+Needle q25/q75 + agentic parity: **PASS on all three configs** (measured
+2026-12-09). Reading: static n7 peaks on math/code but collapses on prose
+(0.20 acceptance — most of its 7-token block is thrown away); static n3 is
+balanced; adaptive matches n3 on prose while retaining ~90% of n7's math peak.
 
 ### 6.4 Prefill
 

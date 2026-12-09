@@ -274,10 +274,24 @@ n_max=7 was the reported 40 t/s real-workload pain point. Adaptive replaces it.
 - All modern GEMM tuning surfaces (bf16 MMA, W4A4/W4A8, cp.async, L2 hints) are
   sm_80+. Revisit only if the model moves off Q4_K MMQ or the GPU changes.
 
-### 7.4 Not yet attempted (ranked candidates for future work)
-1. Graph-captured speculative rounds (seppia: eager 520–760 µs/step vs 225–325 µs
-   graphed) — largest remaining win, needs its own branch + V100 graph-compat work.
-2. PR #33537 (slice output rows in draft graphs): −86% draft compute buffer,
+### 7.4 Graph-captured speculative rounds — closed, already in place (measured 2026-12-09)
+seppia reports eager 520–760 µs/step vs 225–325 µs graphed. Upstream llama.cpp
+already graph-captures decode on this hardware: the arch gate disables graphs
+only below Volta (`ggml-cuda.cu:3539`, `GGML_CUDA_CC_VOLTA = 700`), V100 is
+sm_70, and service logs confirm live capture under adaptive width
+(`graphs reused = 227`, `graph reallocs = 0 / 0`, shapes 3–7 cached).
+Controlled A/B, same 256-gen greedy probe, 2 runs each, same server state:
+- `GGML_CUDA_DISABLE_GRAPHS=1`: 94.3 / 95.0 t/s
+- graphs on (production): 97.4 / 97.5 t/s
+
+Graphs are worth ~3% here, and that value is already captured. The remaining
+idea — fusing draft+verify into one graph — is bounded by one launch overhead
+per ~20 ms speculative round (<1%) and requires cross-model graph surgery;
+closed as not worth it. (`GGML_CUDA_GRAPH_OPT=1`, a graph-level stream/fusion
+opt-in at `ggml-cuda.cu:3659`, exists but was not pursued given the bound.)
+
+### 7.5 Not yet attempted (ranked candidates for future work)
+1. PR #33537 (slice output rows in draft graphs): −86% draft compute buffer,
    identical outputs — memory win, low priority on 32 GiB.
 
 ---
@@ -310,10 +324,11 @@ cross-platform prediction.
 1. DFlash2 support PR (basis of `dflash2-qwen4`, rebased): https://github.com/ggml-org/llama.cpp/pull/33695
 2. Adaptive draft-length request for the DFlash family (independent convergence, field data cited in §4): https://github.com/ggml-org/llama.cpp/issues/34109
 3. Earlier adaptive-width discussion (MTP): https://github.com/ggml-org/llama.cpp/discussions/23738
-4. Draft-graph buffer-size PR (future candidate, §7.4): https://github.com/ggml-org/llama.cpp/pull/33537
+4. Draft-graph buffer-size PR (future candidate, §7.5): https://github.com/ggml-org/llama.cpp/pull/33537
 5. "seppia" — internal reference inference stack (not public). Source of the three
    technique families backported/adapted here: graph-captured speculative rounds
-   (not yet ported, §7.4), confidence- and acceptance-gated verify width (§4),
-   one-line per-request perf telemetry (§3). Its SEAL/KV low-bit findings were
-   independently re-verified negative on this hardware (§7.1).
+   (verified already in place upstream on this hardware, §7.4), confidence- and
+   acceptance-gated verify width (§4), one-line per-request perf telemetry (§3).
+   Its SEAL/KV low-bit findings were independently re-verified negative on this
+   hardware (§7.1).
 6. Upstream master base commit: `a105b1924` (#33702, 2026-12-05).

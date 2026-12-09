@@ -240,7 +240,7 @@ balanced; adaptive matches n3 on prose while retaining ~90% of n7's math peak.
 
 | Context | t/s |
 |---|---|
-| ~3.6K (probe prompts) | 1870–2023 |
+| ~3.6K (probe prompts) | 1866–2023 |
 | ~17K (verify gate) | 2013–2065 |
 | ~144K | ~1120 (decay is attention-bound, §7.3) |
 

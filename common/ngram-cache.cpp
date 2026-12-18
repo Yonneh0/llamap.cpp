@@ -148,6 +148,7 @@ void common_ngram_cache_draft(
     common_ngram_cache & nc_context, common_ngram_cache & nc_dynamic, common_ngram_cache & nc_static
 ) {
     GGML_ASSERT(draft.size() == 1);
+    GGML_ASSERT(ngram_min >= LLAMA_NGRAM_MIN && ngram_max <= LLAMA_NGRAM_MAX && ngram_min <= ngram_max);
     const int inp_size = inp.size();
 
     if (inp_size < LLAMA_NGRAM_STATIC) {

@@ -359,6 +359,7 @@ struct common_params_speculative_draft {
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
     bool adaptive = false; // adapt the draft block width to the recently observed acceptance length
+    bool suffix   = false; // graft n-gram suffix continuations onto the draft chain (DFlash2)
 
     common_params_model mparams;
 

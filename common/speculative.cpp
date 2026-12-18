@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "ngram-cache.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -1006,7 +1007,81 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 };
 
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
+
+// graft n-gram suffix continuations onto a drafted chain (suffix-hint style, adapted to
+// chain verification): continuations are anchored at the last verified token, so they replace an
+// empty chain or extend a chain only when they corroborate it over the chain's full length - a
+// mismatching tail would merely verify as rejected tokens and slow every round down.
+static void common_speculative_suffix_graft(
+        common_ngram_cache & cache, size_t & cache_size,
+        const llama_tokens & prompt, const llama_token id_last,
+        llama_tokens & chain, const int n_budget, const int suffix_min, const int suffix_max) {
+    if (n_budget <= 0) {
+        return;
+    }
+
+    std::vector<llama_token> inp(prompt);
+    inp.push_back(id_last);
+
+    // common_ngram_cache_draft computes ngram windows ending at the draft frontier; with a context
+    // shorter than the largest window the start index goes negative (get_token underflow). Skip
+    // grafting until the live context can fill the window - the DFlash2 chain itself still drafts.
+    if ((int) inp.size() < suffix_max) {
+        return;
+    }
+
+    if (cache_size < inp.size()) {
+        common_ngram_cache_update(cache, suffix_min, suffix_max, inp, (int) inp.size() - (int) cache_size, false);
+        cache_size = inp.size();
+    }
+
+    std::vector<llama_token> cand;
+    cand.push_back(id_last);
+
+    common_ngram_cache_draft(inp, cand, n_budget, suffix_min, suffix_max, cache, cache, cache);
+
+    llama_tokens cont(cand.begin() + 1, cand.end());
+    if (cont.empty()) {
+        return;
+    }
+
+    if (chain.empty()) {
+        for (const auto t : cont) {
+            chain.push_back(t);
+            if ((int) chain.size() >= n_budget) {
+                break;
+            }
+        }
+        return;
+    }
+
+    size_t agree = 0;
+    while (agree < chain.size() && agree < cont.size() && chain[agree] == cont[agree]) {
+        ++agree;
+    }
+
+    if (agree == chain.size()) {
+        for (size_t i = agree; i < cont.size(); ++i) {
+            chain.push_back(cont[i]);
+            if ((int) chain.size() >= n_budget) {
+                break;
+            }
+        }
+    }
+}
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
+    // suffix graft state (see common_speculative_suffix_graft); enabled by DFlash2 when requested
+    struct suffix_state_t {
+        common_ngram_cache cache;
+        size_t cache_size = 0;
+    };
+    bool suffix_enabled = false;
+    std::vector<suffix_state_t> suffix_states;
+    // common_ngram holds at most LLAMA_NGRAM_MAX (4) tokens and the draft threshold arrays in
+    // ngram-cache.cpp are indexed by (ngram_size - suffix_min); sizes beyond 4 truncate silently
+    // and read out of bounds. Keep the graft inside the structure's real capability.
+    static constexpr int suffix_min = 1;
+    static constexpr int suffix_max = LLAMA_NGRAM_MAX;
     common_params_speculative_draft params;
 
     common_batch batch;        // noise tokens
@@ -1704,6 +1779,14 @@ public:
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
             }
+            if (suffix_enabled) {
+                if (suffix_states.size() < n_seq) {
+                    suffix_states.resize(n_seq);
+                }
+                auto & sst = suffix_states[seq_id];
+                common_speculative_suffix_graft(sst.cache, sst.cache_size, *dp.prompt, dp.id_last,
+                        result, params.n_max - (int) result.size(), suffix_min, suffix_max);
+            }
         }
     }
 };
@@ -1727,6 +1810,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         if (adaptive) {
             SPC_INF("%s: adaptive draft width enabled: width = clamp(round(accepted_ema + 1), n_min, n_max), n_max=%d\n",
                     __func__, params.draft.n_max);
+        }
+        if (params.draft.suffix) {
+            suffix_enabled = true;
+            SPC_INF("%s: suffix graft enabled: n-gram continuations (len %d..%d) extend or replace the DFlash2 chain\n",
+                    __func__, suffix_min, suffix_max);
         }
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits

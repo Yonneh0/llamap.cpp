@@ -198,23 +198,28 @@ struct common_speculative_impl {
     // adaptive draft width (backport of the seppia-style confidence-gated verify width):
     // EMA of accepted draft tokens per verification round, fed by common_speculative_accept().
     bool   adaptive    = false;
-    double acc_len_ema = -1.0;
+    std::vector<double> acc_len_ema; // per seq_id; -1: no observation yet (a shared EMA would let
+                                      // one slot's content steer the draft width of the others)
 
-    void note_acceptance(uint16_t n_accepted) {
+    void note_acceptance(llama_seq_id seq_id, uint16_t n_accepted) {
         if (!adaptive) {
             return;
         }
+        if (acc_len_ema.size() <= (size_t) seq_id) {
+            acc_len_ema.resize(seq_id + 1, -1.0);
+        }
         const double v = (double) n_accepted;
-        acc_len_ema = acc_len_ema < 0.0 ? v : 0.75 * acc_len_ema + 0.25 * v;
+        double & ema = acc_len_ema[seq_id];
+        ema = ema < 0.0 ? v : 0.75 * ema + 0.25 * v;
     }
 
     // draft one token beyond the recent mean acceptance, clamped to [max(n_min, 1), n_max];
     // falls back to the static width until the first acceptance observation
-    int32_t adaptive_n_draft(int32_t n_min, int32_t n_max) const {
-        if (!adaptive || acc_len_ema < 0.0) {
+    int32_t adaptive_n_draft(llama_seq_id seq_id, int32_t n_min, int32_t n_max) const {
+        if (!adaptive || (size_t) seq_id >= acc_len_ema.size() || acc_len_ema[seq_id] < 0.0) {
             return n_max;
         }
-        const int32_t target = (int32_t) (acc_len_ema + 1.5);
+        const int32_t target = (int32_t) (acc_len_ema[seq_id] + 1.5);
         const int32_t lo     = std::max(n_min, 1);
         return std::min(std::max(target, lo), n_max);
     }
@@ -1015,7 +1020,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 static void common_speculative_suffix_graft(
         common_ngram_cache & cache, size_t & cache_size,
         const llama_tokens & prompt, const llama_token id_last,
-        llama_tokens & chain, const int n_budget, const int suffix_min, const int suffix_max) {
+        llama_tokens & chain, const int n_budget, const int suffix_min, const int suffix_max,
+        common_ngram_cache & nc_dynamic, common_ngram_cache & nc_static) {
     if (n_budget <= 0) {
         return;
     }
@@ -1023,6 +1029,11 @@ static void common_speculative_suffix_graft(
     std::vector<llama_token> inp(prompt);
     inp.push_back(id_last);
 
+    if (cache_size > inp.size()) {
+        // context was truncated (slot reuse / new conversation): drop stale n-grams
+        cache = common_ngram_cache();
+        cache_size = 0;
+    }
     if (cache_size < inp.size()) {
         common_ngram_cache_update(cache, suffix_min, suffix_max, inp, (int) inp.size() - (int) cache_size, false);
         cache_size = inp.size();
@@ -1031,7 +1042,7 @@ static void common_speculative_suffix_graft(
     std::vector<llama_token> cand;
     cand.push_back(id_last);
 
-    common_ngram_cache_draft(inp, cand, n_budget, suffix_min, suffix_max, cache, cache, cache);
+    common_ngram_cache_draft(inp, cand, n_budget, suffix_min, suffix_max, cache, nc_dynamic, nc_static);
 
     llama_tokens cont(cand.begin() + 1, cand.end());
     if (cont.empty()) {
@@ -1066,6 +1077,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // suffix graft state (see common_speculative_suffix_graft); enabled by DFlash2 when requested
     struct suffix_state_t {
         common_ngram_cache cache;
+        common_ngram_cache unused_dynamic; // this graft matches on the live context only
+        common_ngram_cache unused_static;
         size_t cache_size = 0;
     };
     bool suffix_enabled = false;
@@ -1775,7 +1788,8 @@ public:
                 }
                 auto & sst = suffix_states[seq_id];
                 common_speculative_suffix_graft(sst.cache, sst.cache_size, *dp.prompt, dp.id_last,
-                        result, params.n_max - (int) result.size(), suffix_min, suffix_max);
+                        result, params.n_max - (int) result.size(), suffix_min, suffix_max,
+                        sst.unused_dynamic, sst.unused_static);
             }
         }
     }
@@ -1845,7 +1859,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = adaptive_n_draft(params.n_min, params.n_max);
+            const int32_t n_draft = adaptive_n_draft(seq_id, params.n_min, params.n_max);
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -3841,7 +3855,7 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
             impl->n_acc_tokens += n_accepted;
         }
 
-        impl->note_acceptance(n_accepted);
+        impl->note_acceptance(seq_id, n_accepted);
 
         impl->accept(seq_id, n_accepted, false);
         impl->n_call_accept++;

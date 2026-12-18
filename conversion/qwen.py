@@ -932,7 +932,21 @@ class DFlashModel(Qwen3Model):
         if target_cls is not type(self):
             if target_arch == "NemotronHForCausalLM":
                 setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
-            target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+            if isinstance(self, target_cls):
+                # the handler is an ancestor of the draft class: the unbound call below passes a
+                # self that zero-argument super() inside it accepts
+                target_cls.set_vocab(self)
+            else:
+                # unrelated handler (e.g. Qwen4Exp for the Qwen4-35B-A3B draft): running it
+                # unbound makes its zero-argument super() raise, because self is not an instance
+                # of target_cls. Run it on a real instance of its own class instead, sharing this
+                # instance's state so the writer and metadata objects stay shared.
+                shim = target_cls.__new__(target_cls)
+                shim.__dict__ = self.__dict__
+                try:
+                    shim.set_vocab()
+                finally:
+                    self.__dict__ = shim.__dict__
         else:
             super().set_vocab()
 

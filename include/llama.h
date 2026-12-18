@@ -639,6 +639,9 @@ extern "C" {
 
     // Get metadata value as a string by key name
     LLAMA_API int32_t llama_model_meta_val_str(const struct llama_model * model, const char * key, char * buf, size_t buf_size);
+    // returns default_value if the key is absent or not numeric
+    LLAMA_API float   llama_model_meta_val_f32(const struct llama_model * model, const char * key, float default_value);
+    LLAMA_API int32_t llama_model_meta_val_i32(const struct llama_model * model, const char * key, int32_t default_value);
 
     // Get the number of metadata key/value pairs
     LLAMA_API int32_t llama_model_meta_count(const struct llama_model * model);

@@ -4115,6 +4115,29 @@ int32_t llama_model_meta_val_str(const llama_model * model, const char * key, ch
     }
     return snprintf(buf, buf_size, "%s", it->second.c_str());
 }
+float llama_model_meta_val_f32(const llama_model * model, const char * key, float default_value) {
+    const auto & it = model->gguf_kv.find(key);
+    if (it == model->gguf_kv.end()) {
+        return default_value;
+    }
+    try {
+        return std::stof(it->second);
+    } catch (...) {
+        return default_value;
+    }
+}
+
+int32_t llama_model_meta_val_i32(const llama_model * model, const char * key, int32_t default_value) {
+    const auto & it = model->gguf_kv.find(key);
+    if (it == model->gguf_kv.end()) {
+        return default_value;
+    }
+    try {
+        return std::stoi(it->second);
+    } catch (...) {
+        return default_value;
+    }
+}
 
 int32_t llama_model_meta_count(const llama_model * model) {
     return (int)model->gguf_kv.size();

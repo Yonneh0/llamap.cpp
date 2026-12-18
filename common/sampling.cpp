@@ -191,6 +191,26 @@ std::string common_params_sampling::print() const {
 struct common_sampler * common_sampler_init(
         const struct llama_model * model,
         struct common_params_sampling & params) {
+    // GGUF-embedded sampling defaults (e.g. unsloth UD quants ship general.sampling.*)
+    // applied only where the value is still at llama.cpp's built-in default, so explicit CLI
+    // arguments always take precedence (except the edge case of passing the exact built-in value)
+    {
+        const float   gg_temp  = llama_model_meta_val_f32(model, "general.sampling.temp", -1.0f);
+        const int32_t gg_top_k = llama_model_meta_val_i32(model, "general.sampling.top_k", -1);
+        const float   gg_top_p = llama_model_meta_val_f32(model, "general.sampling.top_p", -1.0f);
+
+        bool applied = false;
+
+        if (gg_temp  > 0.0f  && params.temp  == 0.80f) { params.temp  = gg_temp;  applied = true; }
+        if (gg_top_k >= 0    && params.top_k == 40)    { params.top_k = gg_top_k; applied = true; }
+        if (gg_top_p >= 0.0f && params.top_p == 0.95f) { params.top_p = gg_top_p; applied = true; }
+
+        if (applied) {
+            LOG_INF("%s: applied GGUF-embedded sampling defaults: temp=%.3f, top_k=%d, top_p=%.3f\n",
+                    __func__, params.temp, params.top_k, params.top_p);
+        }
+    }
+
     if (!std::isfinite(params.penalty_repeat) ||
         params.penalty_repeat <= 0.0f ||
         !std::isfinite(1.0f/params.penalty_repeat)) {

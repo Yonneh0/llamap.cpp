@@ -1332,7 +1332,9 @@ bool ggml_sycl_grouped_dequant_gemm_device_supported(ggml_type src0_type, bool r
     }
     const int64_t total_rows = n_ids * n_tokens;
     // The active expert count is unknown until the GPU builds the schedule.
-    if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
+    // GGML_SYCL_MMID_SCHED_F32 lifts the F32 policy for this path only (bf16/tf32 operands);
+    // the fused-dequant and host-scheduled grouped GEMM gates keep the f32 library policy.
+    if (!ggml_sycl_mmid_device_path_allowed() ||
         !ggml_sycl_xmx_gather_type_enabled(src0_type) || !fg_visit_type(src0_type, reordered, [](auto) {}) ||
         !ggml_sycl_grouped_dequant_gemm_shape_ok(src0_type, M, K, total_rows, std::min(n_as, total_rows),
                                                 (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_UNBOUNDED) != 0)) {

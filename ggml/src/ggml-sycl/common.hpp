@@ -115,6 +115,10 @@ extern int g_ggml_sycl_xmx_gather_types;
 enum ggml_sycl_mmid_sched_bit {
     GGML_SYCL_MMID_SCHED_DEVICE    = 1 << 0,
     GGML_SYCL_MMID_SCHED_UNBOUNDED = 1 << 1,
+    // Run the device-scheduled MoE GEMM even when dynamic precision is F32. The F32 policy keeps
+    // the library GEMM in f32 and turns the XMX fused paths off; with this bit the device schedule
+    // runs with the combo picker's bf16/tf32 operands instead - a precision change, so opt-in.
+    GGML_SYCL_MMID_SCHED_F32       = 1 << 2,
 };
 extern int g_ggml_sycl_mmid_sched;
 // Which joint_matrix combinations the XMX dequant-GEMM paths may use, one bit each (see xmx.hpp).
@@ -147,6 +151,14 @@ extern int g_ggml_sycl_dynamic_precision;
 // GGML_SYCL_DYNAMIC_REQUIRED_PRECISION: the XMX type an F32 src1 request may run on instead of f32
 // (TF32, or BF16 which also allows tf32). F32 (default): none. F16: src1 requests are ignored.
 extern int g_ggml_sycl_dynamic_required_precision;
+
+// True when the device-scheduled MoE GEMM may run under the current dynamic-precision policy:
+// always, except that an F32 build keeps the library GEMM in f32 and turns the XMX fused paths
+// off unless GGML_SYCL_MMID_SCHED_F32 opts the device schedule back in (bf16/tf32 operands).
+static inline bool ggml_sycl_mmid_device_path_allowed() {
+    return g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 ||
+           (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_F32) != 0;
+}
 
 // [TAG_GGML_PREC] src1 precision request of the MUL_MAT/MUL_MAT_ID op dst
 static inline int32_t ggml_sycl_src1_prec(const ggml_tensor * dst) {

@@ -7321,9 +7321,13 @@ static bool graph_node_is_in_local_device(ggml_backend_buffer_type_t device_buft
 
 static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgraph * cgraph) {
     if (ggml_sycl_info().active_device_count > 1) {
-        // A sycl_ex::command_graph object can only be created for a single device
-        GGML_LOG_DEBUG("%s: disabling SYCL graphs due to multiple devices\n", __func__);
-        return false;
+        // b60-eff (AUDIT-9 T6b): per-device capture. The scheduler hands each backend a
+        // device-local subgraph (ggml-backend.cpp graph_compute_async per split), and the
+        // per-node locality scan below still rejects foreign/split-buffer nodes, so each
+        // sycl_ex::command_graph is still built on a single device's stream. The old global
+        // bail blocked capture on 2x B60 even though per-context capture is structurally safe.
+        GGML_LOG_INFO("%s: %d active devices; SYCL graphs: per-device capture enabled (b60-eff)\n",
+                      __func__, ggml_sycl_info().active_device_count);
     }
 
     const ggml_backend_buffer_type_t device_buft = ggml_backend_sycl_buffer_type(ctx->device);

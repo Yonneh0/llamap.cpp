@@ -7406,9 +7406,13 @@ static bool graph_node_is_in_local_device(ggml_backend_buffer_type_t device_buft
 
 static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgraph * cgraph) {
     if (ggml_sycl_info().active_device_count > 1) {
-        // A sycl_ex::command_graph object can only be created for a single device
-        GGML_LOG_DEBUG("%s: disabling SYCL graphs due to multiple devices\n", __func__);
-        return false;
+        // Per-device capture: the scheduler hands each backend a device-local subgraph
+        // (see ggml-backend.cpp graph_compute_async per split), and the per-node locality
+        // scan below still rejects foreign/split-buffer nodes, so each sycl_ex::command_graph
+        // is still built against a single device's stream. A multi-device host therefore no
+        // longer vetoes graph capture outright; each context captures its own device's graph.
+        GGML_LOG_DEBUG("%s: %d active devices; SYCL graphs: per-device capture (multi-device hosts no longer veto)\n",
+                       __func__, ggml_sycl_info().active_device_count);
     }
 
     const ggml_backend_buffer_type_t device_buft = ggml_backend_sycl_buffer_type(ctx->device);

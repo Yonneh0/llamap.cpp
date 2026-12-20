@@ -1,3 +1,9 @@
+// glibc affinity extensions (cpu_set_t, pthread_getaffinity_np/pthread_setaffinity_np) used by the
+// CPU pool placement policy in this file (Strata backport, see the policy block below).
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -33,6 +39,14 @@
 #include <thread>
 #include <unordered_set>
 #include <vector>
+
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 #if defined(__APPLE__) && defined(__MACH__)
 #include <sys/types.h>
@@ -200,6 +214,488 @@ static int cpu_count_math_cpus(int n_cpu) {
 
 #endif // __x86_64__ && __linux__
 
+// --------------------------------------------------------------------------------------------------------------------
+// CPU pool sizing / placement policy â€” backport from Strata (github.com/Niko1221/Strata, MIT).
+//
+// Provenance (all at Strata commit 1503ce9f, 2026-12-19):
+//   * worker-count policy + warn-never-force wording:
+//       engine/include/strata/kernels/cpu/pool_plan.hpp:26-146
+//   * Linux topology detection (sched_getaffinity inter sysfs inter cpu_capacity inter hybrid PMU
+//     lists; one worker CPU per physical core; P-first):
+//       engine/src/kernels/cpu/pool.cpp:475-647 (cgroup plumbing: 301-339)
+//   * cgroup CPU quota parser (v2 cpu.max + v1 cfs; tightest on the way to the mount root):
+//       engine/include/strata/kernels/cpu/cgroup_cpu.hpp (whole file)
+//   * host-thread reservation rationale ("THE RESERVATION IS A FICTION UNLESS THE HOST IS ACTUALLY
+//     PUT THERE"): engine/include/strata/kernels/cpu/pool.hpp:150-176
+//
+// Calibration for MS-R1 (CIX CP8180: 8x Cortex-A720 + 4x Cortex-A520, DRAM-bound lockstep pool):
+// E-cores are excluded from the worker pool. The portable principle is "exclude E-cores from the
+// DRAM-bound lockstep pool", calibrated by the measured t8-best, NOT by Strata's E>P formula (which
+// never fires on 8P+4E); Strata's own numbers are not carried over â€” their repo has no ARM
+// big.LITTLE measurement at all (docs/llama-cpp/strata-portability.md R1/R6/R7, section 0).
+//
+// Philosophy inherited from Strata (pool_plan.hpp:16-17): a configured count always runs as given;
+// recommend, never force.
+// --------------------------------------------------------------------------------------------------------------------
+#if defined(__linux__)
+namespace {
+
+struct pool_topology {
+    bool known = false;              // sysfs gave a usable core layout
+    bool hybrid = false;             // P/E classification succeeded and both classes exist
+    std::vector<int> allowed;        // CPUs this process may run on (sched_getaffinity)
+    std::vector<int> p_cores;        // one logical CPU per P physical core, in allowed order
+    std::vector<int> e_cores;        // one logical CPU per E physical core, in allowed order
+    int p_phys = 0;
+    int e_phys = 0;
+    double quota = 0.0;              // cgroup cpu.max in CPUs; 0 = no limit
+};
+
+// --- cgroup CPU quota: port of Strata cgroup_cpu.hpp (MIT) @1503ce9f --------------------------------
+// v2 "<quota> <period>" or "max <period>"; v1 cpu.cfs_quota_us / cpu.cfs_period_us. The limit that
+// applies is the smallest quota from this process's group up to the mount root (works with or
+// without a container cgroup namespace), exactly as in the original.
+double cgroup_v2_quota(const std::string & dir) {
+    std::ifstream f(dir + "/cpu.max");
+    if (!f) { return 0.0; }
+    std::string quota_s;
+    long long period = 0;
+    if (!(f >> quota_s >> period) || quota_s == "max" || period <= 0) { return 0.0; }
+    char * end = nullptr;
+    const double q = std::strtod(quota_s.c_str(), &end);
+    return (end != quota_s.c_str() && q > 0) ? q / (double) period : 0.0;
+}
+
+double cgroup_v1_quota(const std::string & dir) {
+    std::ifstream fq(dir + "/cpu.cfs_quota_us");
+    std::ifstream fp(dir + "/cpu.cfs_period_us");
+    if (!fq || !fp) { return 0.0; }
+    long long quota = 0, period = 0;
+    if (!(fq >> quota) || !(fp >> period)) { return 0.0; }
+    return (quota > 0 && period > 0) ? (double) quota / (double) period : 0.0;
+}
+
+double tightest_on_the_way(const std::string & base, const std::vector<std::string> & parts,
+                           double (*one)(const std::string &)) {
+    double best = 0.0;
+    std::string dir = base;
+    for (size_t i = 0;; ++i) {
+        const double q = one(dir);
+        if (q > 0.0 && (best <= 0.0 || q < best)) { best = q; }
+        if (i >= parts.size()) { break; }
+        dir += "/" + parts[i];
+    }
+    return best;
+}
+
+double cgroup_cpu_quota() {
+    std::string self;
+    {
+        std::ifstream f("/proc/self/cgroup");
+        self.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    }
+    const std::string root = "/sys/fs/cgroup";
+    double best = 0.0;
+    auto take = [&best](double q) { if (q > 0.0 && (best <= 0.0 || q < best)) { best = q; } };
+    bool any_line = false;
+    std::istringstream in(self);
+    std::string line;
+    while (std::getline(in, line)) {
+        const size_t c1 = line.find(':');
+        const size_t c2 = c1 == std::string::npos ? std::string::npos : line.find(':', c1 + 1);
+        if (c2 == std::string::npos) { continue; }
+        const std::string controllers = line.substr(c1 + 1, c2 - c1 - 1);
+        std::vector<std::string> parts;
+        {
+            std::istringstream ps(line.substr(c2 + 1));
+            std::string part;
+            bool bad = false;
+            while (std::getline(ps, part, '/')) {
+                if (part.empty() || part == ".") { continue; }
+                if (part == "..") { bad = true; break; }
+                parts.push_back(part);
+            }
+            if (bad) { continue; }
+        }
+        any_line = true;
+        if (controllers.empty()) {                                   // cgroup v2 (unified)
+            take(tightest_on_the_way(root, parts, cgroup_v2_quota));
+        } else {                                                     // v1: lines listing the cpu controller
+            bool has_cpu = false;
+            std::istringstream cs(controllers);
+            std::string name;
+            while (std::getline(cs, name, ',')) { has_cpu = has_cpu || name == "cpu"; }
+            if (!has_cpu) { continue; }
+            for (const char * mount : {"/cpu", "/cpu,cpuacct", "/cpuacct,cpu"}) {
+                take(tightest_on_the_way(root + mount, parts, cgroup_v1_quota));
+            }
+        }
+    }
+    if (!any_line) {                                                 // no /proc/self/cgroup: mount root
+        take(cgroup_v2_quota(root));
+        take(cgroup_v1_quota(root + "/cpu"));
+    }
+    return best;
+}
+
+// --- topology detection: port of Strata pool.cpp detect_cpu_topology_impl (Linux path) -------------
+long sysfs_long(int cpu, const char * what) {
+    char path[128];
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/%s", cpu, what);
+    long v = -1;
+    if (std::FILE * f = std::fopen(path, "r")) {
+        if (std::fscanf(f, "%ld", &v) != 1) { v = -1; }
+        std::fclose(f);
+    }
+    return v;
+}
+
+bool cpulist_read(const char * path, std::vector<int> & out) {
+    std::ifstream f(path);
+    if (!f) { return false; }
+    std::string text;
+    std::getline(f, text);
+    const char * p = text.c_str();
+    while (*p) {
+        char * end = nullptr;
+        const long lo = std::strtol(p, &end, 10);
+        if (end == p) { break; }
+        long hi = lo;
+        if (*end == '-') { p = end + 1; hi = std::strtol(p, &end, 10); }
+        for (long c = lo; c <= hi && c < 4096; ++c) { out.push_back((int) c); }
+        p = end;
+        while (*p == ',' || *p == ' ' || *p == '\n') { ++p; }
+    }
+    return !out.empty();
+}
+
+pool_topology detect_pool_topology() {
+    pool_topology t;
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (pthread_getaffinity_np(pthread_self(), sizeof(mask), &mask) != 0) {
+        return t;                                    // unknown: caller falls back to old behavior
+    }
+    long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+    if (ncpu <= 0 || ncpu > CPU_SETSIZE) { ncpu = CPU_SETSIZE; }
+    for (long cpu = 0; cpu < ncpu; ++cpu) {
+        if (CPU_ISSET((int) cpu, &mask)) { t.allowed.push_back((int) cpu); }
+    }
+    if (t.allowed.empty()) { return t; }
+
+    // Intel hybrid PMU lists, if this kernel has them (Strata #798/#3262). On ARM they never exist
+    // and classification falls to cpu_capacity, exactly as Strata's fallback does.
+    std::vector<int> pmu_core, pmu_atom, pmu_lowpower;
+    const bool pmu = cpulist_read("/sys/devices/cpu_core/cpus", pmu_core) &&
+                     cpulist_read("/sys/devices/cpu_atom/cpus", pmu_atom);
+    cpulist_read("/sys/devices/cpu_lowpower/cpus", pmu_lowpower);
+
+    // pass 1: collect topology; note the largest capacity seen
+    struct cpu_info { int cpu; long pkg, core, cap; };
+    std::vector<cpu_info> infos;
+    long max_cap = 0;
+    bool layout_ok = true;
+    for (int cpu : t.allowed) {
+        cpu_info ci;
+        ci.cpu  = cpu;
+        ci.pkg  = sysfs_long(cpu, "topology/physical_package_id");
+        ci.core = sysfs_long(cpu, "topology/core_id");
+        ci.cap  = sysfs_long(cpu, "cpu_capacity");
+        if (ci.pkg < 0 || ci.core < 0) { layout_ok = false; }
+        if (ci.cap > max_cap) { max_cap = ci.cap; }
+        infos.push_back(ci);
+    }
+    if (!layout_ok) { return t; }                   // no reliable sysfs layout: fall back
+
+    // pass 2: classify (PMU lists first, else capacity < 90% of max = E, Strata pool_plan.hpp:57-65)
+    // and keep one logical CPU per physical core (first allowed of each (pkg, core) â€” Strata #40).
+    std::vector<std::pair<long, long>> seen;
+    for (const cpu_info & ci : infos) {
+        bool is_e = false;
+        if (pmu) {
+            const auto in = [&](const std::vector<int> & v) {
+                return std::find(v.begin(), v.end(), ci.cpu) != v.end(); };
+            if (in(pmu_atom) || in(pmu_lowpower)) { is_e = true; }
+            else if (in(pmu_core))               { is_e = false; }
+            else { is_e = (ci.cap > 0 && max_cap > 0 && ci.cap * 10 < max_cap * 9); }
+        } else {
+            is_e = (ci.cap > 0 && max_cap > 0 && ci.cap * 10 < max_cap * 9);
+        }
+        const std::pair<long, long> key{ci.pkg, ci.core};
+        const bool first_of_core =
+            std::find(seen.begin(), seen.end(), key) == seen.end();
+        if (first_of_core) { seen.push_back(key); }
+        if (is_e) {
+            t.e_phys += first_of_core ? 1 : 0;
+            if (first_of_core) { t.e_cores.push_back(ci.cpu); }
+        } else {
+            t.p_phys += first_of_core ? 1 : 0;
+            if (first_of_core) { t.p_cores.push_back(ci.cpu); }
+        }
+    }
+    t.known  = !t.p_cores.empty() || !t.e_cores.empty();
+    t.hybrid = (t.p_phys > 0 && t.e_phys > 0);
+    t.quota  = cgroup_cpu_quota();
+    return t;
+}
+
+const pool_topology & pool_topology_cached() {
+    static const pool_topology t = detect_pool_topology();
+    return t;
+}
+
+// --- worker-count policy: port of Strata plan_pool_workers (pool_plan.hpp:76-123), calibrated ----
+int plan_pool_workers(const pool_topology & t, std::string & limit) {
+    if (!t.known) { limit = "topology unknown"; return -1; }
+    const int total_phys = t.p_phys + t.e_phys;
+    int base;
+    std::vector<std::string> why;
+    if (t.hybrid && t.e_phys > t.p_phys) {
+        // Strata's measured E-heavy rule (pool_plan.hpp:103-109): P-1 + E/2 workers.
+        base = std::max(1, t.p_phys - 1 + t.e_phys / 2);
+        why.push_back("Strata E>P rule: P-1 + E/2");
+    } else if (t.hybrid) {
+        // MS-R1 calibration: E-cores stay off the DRAM-bound lockstep pool (t8-best measured).
+        base = t.p_phys;
+        why.push_back("P-cores only (E-cores kept off the DRAM-bound lockstep pool)");
+    } else {
+        base = total_phys;
+    }
+    if (base >= 16) {                               // kPoolReserveFrom/kPoolReserve, pool_plan.hpp:31-32,99-102
+        base -= 1;
+        why.push_back("one core kept free for the process's other threads");
+    }
+    if (t.quota > 0.0) {                           // pool_plan.hpp:110-116
+        const int q = std::max(1, (int) t.quota - 1);
+        if (q < base) {
+            base = q;
+            why.push_back("clamped by the cgroup CPU quota");
+        }
+    }
+    if (base > 32) {                               // kPoolWorkersCap, pool_plan.hpp:26-28,117-120
+        base = 32;
+        why.push_back("measured cap: past 32 the barrier costs more than the extra cores read");
+    }
+    base = std::max(1, base);
+    limit = why.empty() ? "all physical cores" : why[0];
+    for (size_t i = 1; i < why.size(); ++i) { limit += "; " + why[i]; }
+    return base;
+}
+
+// --- warn-never-force wording: port of Strata pool_workers_warning (pool_plan.hpp:126-146) -------
+std::string plan_warning(int requested, const pool_topology & t, int planned) {
+    if (requested <= 0 || requested <= planned) { return ""; }
+    std::string s = std::to_string(requested) + " threads requested, but this CPU uses about " +
+                    std::to_string(planned) + " well";
+    if (t.hybrid && requested > t.p_phys) {
+        s += ": the extra threads run on E-cores and are the stragglers of every graph barrier";
+    }
+    if (!t.allowed.empty() && requested > (int) t.allowed.size()) {
+        s += " (and this process may run on only " + std::to_string(t.allowed.size()) + " CPUs)";
+    }
+    s += ". Recommended: -t " + std::to_string(planned) + " (or leave -t out). It still runs as configured.";
+    return s;
+}
+
+// --- explicit worker list: port of Strata parse_pool_cores (pool_plan.hpp:183-225) ---------------
+bool parse_pool_cores_list(const std::string & text, std::vector<int> & out, std::string & err) {
+    out.clear();
+    err.clear();
+    size_t i = 0;
+    auto skip = [&] { while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) { ++i; } };
+    auto number = [&](long & v) {
+        skip();
+        if (i >= text.size() || text[i] < '0' || text[i] > '9') { return false; }
+        v = 0;
+        while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
+            v = v * 10 + (text[i] - '0');
+            if (v > 100000) { return false; }
+            ++i;
+        }
+        return true;
+    };
+    skip();
+    if (i >= text.size()) { err = "the list is empty (write it like 0,2,4,6 or 2-14:2)"; return false; }
+    for (;;) {
+        long lo = 0, hi = 0, step = 1;
+        if (!number(lo)) { err = "not a list of logical processor numbers (write it like 0,2,4,6 or 2-14:2)"; out.clear(); return false; }
+        hi = lo;
+        skip();
+        if (i < text.size() && text[i] == '-') {
+            ++i;
+            if (!number(hi) || hi < lo) { err = "a range that does not go up (write it like 2-14:2)"; out.clear(); return false; }
+            skip();
+            if (i < text.size() && text[i] == ':') {
+                ++i;
+                if (!number(step) || step < 1) { err = "a step that is not a positive number"; out.clear(); return false; }
+            }
+        }
+        for (long c = lo; c <= hi; c += step) {
+            if (std::find(out.begin(), out.end(), (int) c) == out.end()) { out.push_back((int) c); }
+            if (out.size() > 4096) { err = "the list has more than 4096 logical processors"; out.clear(); return false; }
+        }
+        skip();
+        if (i == text.size()) { break; }
+        if (text[i] != ',') { err = "not a comma-separated list of logical processor numbers"; out.clear(); return false; }
+        ++i;
+    }
+    return true;
+}
+
+// --- placement line helper: port of Strata format_cpu_list (pool_plan.hpp:164-178) ---------------
+std::string format_cpu_list(const std::vector<int> & v) {
+    if (v.empty()) { return "none"; }
+    auto num = [](int x) { return std::to_string(x); };
+    if (v.size() >= 4) {
+        const int step = v[1] - v[0];
+        bool even = step != 0;
+        for (size_t i = 2; even && i < v.size(); ++i) { even = v[i] - v[i - 1] == step; }
+        if (even) { return step == 1 ? num(v.front()) + "-" + num(v.back())
+                                     : num(v[0]) + "," + num(v[1]) + ",...," + num(v.back()); }
+    }
+    std::string s;
+    for (size_t i = 0; i < v.size() && i < 64; ++i) { s += (i ? "," : "") + num(v[i]); }
+    if (v.size() > 64) { s += ",... and " + std::to_string(v.size() - 64) + " more"; }
+    return s;
+}
+
+// --- R6: host-thread reservation. The main thread (sampling/detok/HTTP between graph barriers)
+// is pinned off the worker mask so it stops stealing pool bandwidth (Strata pool.hpp:150-176).
+// Threads created afterwards inherit this affinity â€” that is why --pin-host off exists.
+void apply_host_pin(const common_cpu_params & cp, const pool_topology & topo,
+                    const std::vector<int> & worker_cpus, bool placement_derived) {
+    const bool pin = cp.pin_host == 1 || (cp.pin_host < 0 && placement_derived);
+    if (!pin) { return; }
+    int target = -1;
+    if (topo.known && topo.hybrid && !topo.e_cores.empty()) {
+        target = topo.e_cores.front();
+    } else if (topo.known && !worker_cpus.empty()) {
+        for (int cpu : topo.allowed) {
+            if (std::find(worker_cpus.begin(), worker_cpus.end(), cpu) == worker_cpus.end()) {
+                target = cpu;
+                break;
+            }
+        }
+    }
+    if (target < 0) { return; }
+    // never steal a CPU the user explicitly listed as a worker
+    if (!cp.pool_cores.empty()) {
+        std::vector<int> listed; std::string err;
+        if (parse_pool_cores_list(cp.pool_cores, listed, err) &&
+            std::find(listed.begin(), listed.end(), target) != listed.end()) {
+            return;
+        }
+    }
+    cpu_set_t s;
+    CPU_ZERO(&s);
+    CPU_SET(target, &s);
+    if (pthread_setaffinity_np(pthread_self(), sizeof(s), &s) == 0) {
+        COM_INFO("pin-host: main thread pinned to CPU %d (off the worker mask); threads spawned "
+                 "later inherit this â€” use --pin-host off to disable\n", target);
+    } else {
+        COM_WRN("pin-host: pthread_setaffinity_np failed â€” continuing unpinned\n");
+    }
+}
+
+// --- the policy entry point, called from postprocess_cpu_params -----------------------------------
+void apply_pool_placement_policy(common_cpu_params & cpuparams, bool threads_were_auto) {
+    static bool pin_done = false;
+    const pool_topology & topo = pool_topology_cached();
+    if (!topo.known) { return; }                    // no sysfs layout: old behavior stands
+
+    int max_cpu = -1;
+    for (int c : topo.allowed) { max_cpu = std::max(max_cpu, c); }
+    if (max_cpu >= GGML_MAX_N_THREADS) {
+        COM_WRN("pool policy: CPU id %d >= GGML_MAX_N_THREADS (%d) â€” placement left to the OS\n",
+                max_cpu, GGML_MAX_N_THREADS);
+        return;
+    }
+
+    std::string limit;
+    const int planned = plan_pool_workers(topo, limit);
+    if (planned < 1) { return; }
+
+    std::vector<int> workers;                       // the mask we will apply, P-first
+    bool mask_applied = false;
+    bool placement_derived = false;
+
+    if (!cpuparams.pool_cores.empty()) {
+        // --pool-cores: explicit Strata-style override (recommend, never force)
+        std::vector<int> list;
+        std::string err;
+        if (!parse_pool_cores_list(cpuparams.pool_cores, list, err)) {
+            COM_ERR("pool policy: --pool-cores '%s': %s â€” ignoring the list\n",
+                    cpuparams.pool_cores.c_str(), err.c_str());
+        } else {
+            std::vector<int> dropped;
+            std::vector<std::pair<long, long>> seen;
+            for (int c : list) {
+                const bool allowed =
+                    std::find(topo.allowed.begin(), topo.allowed.end(), c) != topo.allowed.end();
+                if (!allowed) { dropped.push_back(c); continue; }
+                workers.push_back(c);
+            }
+            if (!dropped.empty()) {
+                COM_WRN("pool policy: --pool-cores dropped %s (not allowed for this process)\n",
+                        format_cpu_list(dropped).c_str());
+            }
+            placement_derived = true;
+            if (threads_were_auto) {
+                cpuparams.n_threads = (int32_t) workers.size();
+            } else if ((int32_t) workers.size() != cpuparams.n_threads) {
+                COM_WRN("pool policy: --pool-cores lists %zu CPUs but -t %d â€” running as configured\n",
+                        workers.size(), cpuparams.n_threads);
+            }
+        }
+    }
+
+    if (workers.empty()) {
+        // derive from topology (R7): one worker CPU per physical core, P-first, capped at n_threads
+        std::vector<int> primaries = topo.p_cores;
+        if (!topo.hybrid) {
+            primaries.insert(primaries.end(), topo.e_cores.begin(), topo.e_cores.end());
+        }
+        if (primaries.empty()) { return; }
+        const int take = std::min((int) primaries.size(), cpuparams.n_threads);
+        workers.assign(primaries.begin(), primaries.begin() + take);
+        placement_derived = true;
+        if (threads_were_auto) {
+            // n_threads already equals the planned count from common_cpu_get_num_math(); keep them
+            // consistent even if the two paths ever disagree.
+            cpuparams.n_threads = (int32_t) workers.size();
+        } else {
+            const std::string warn = plan_warning(cpuparams.n_threads, topo, planned);
+            if (!warn.empty()) { COM_WRN("pool policy: %s\n", warn.c_str()); }
+        }
+    }
+
+    if (workers.empty()) { return; }
+
+    // apply the derived mask (only when the user gave no explicit --cpu-mask/--cpu-range)
+    bool user_mask = false;
+    for (int32_t i = 0; i < GGML_MAX_N_THREADS; i++) {
+        if (cpuparams.cpumask[i]) { user_mask = true; break; }
+    }
+    if (!user_mask) {
+        for (int32_t i = 0; i < GGML_MAX_N_THREADS; i++) { cpuparams.cpumask[i] = false; }
+        for (int c : workers) { cpuparams.cpumask[c] = true; }
+        cpuparams.mask_valid = true;
+        mask_applied = true;
+    }
+
+    COM_INFO("pool: %d worker threads on logical CPUs %s (%s; %s)\n",
+             (int) workers.size(), format_cpu_list(workers).c_str(), limit.c_str(),
+             mask_applied ? "mask applied" : "user mask kept");
+
+    if (!pin_done) {
+        pin_done = true;
+        apply_host_pin(cpuparams, topo, mask_applied ? workers : std::vector<int>(), mask_applied || placement_derived);
+    }
+}
+
+}  // namespace
+#endif  // __linux__
+
 /**
  * Returns number of CPUs on system that are useful for math.
  */
@@ -244,6 +740,19 @@ int32_t common_cpu_get_num_math() {
         smt_factor = logical_cpus / phy_cpus;
     }
     return phy_cpus * std::min(smt_factor, 2);
+#elif defined(__linux__)
+    // Strata-derived pool policy (see the policy block above): the planned lockstep-pool worker
+    // count for this CPU. Falls through to physical-core counting when topology is unknown.
+    {
+        const pool_topology & topo = pool_topology_cached();
+        if (topo.known) {
+            std::string limit;
+            const int32_t planned = plan_pool_workers(topo, limit);
+            if (planned > 0) {
+                return planned;
+            }
+        }
+    }
 #endif
     return common_cpu_get_num_physical_cores();
 }
@@ -308,6 +817,7 @@ bool set_process_priority(enum ggml_sched_priority prio) {
 
 void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_params * role_model) {
     int32_t n_set = 0;
+    const bool threads_were_auto = cpuparams.n_threads < 0;
 
     if (cpuparams.n_threads < 0) {
         // Assuming everything about cpuparams is invalid
@@ -318,6 +828,13 @@ void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_para
         }
     }
 
+#if defined(__linux__)
+    // Strata-derived pool policy (R1+R7+R6): derive worker count/placement from topology when the
+    // user asked for neither -t nor a mask; honor --pool-cores / --pin-host; warn, never force.
+    apply_pool_placement_policy(cpuparams, threads_were_auto);
+#endif
+
+    n_set = 0;
     for (int32_t i = 0; i < GGML_MAX_N_THREADS; i++) {
         if (cpuparams.cpumask[i]) {
             n_set++;

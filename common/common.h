@@ -82,6 +82,8 @@ struct common_cpu_params {
     enum ggml_sched_priority  priority   = GGML_SCHED_PRIO_NORMAL;  // Scheduling prio : (0 - normal, 1 - medium, 2 - high, 3 - realtime)
     bool     strict_cpu                  = false;   // Use strict CPU placement
     uint32_t poll                        = 50;      // Polling (busywait) level (0 - no polling, 100 - mostly polling)
+    std::string pool_cores;                        // --pool-cores: explicit worker CPU list ("0,2,4" / "2-14:2"); empty = auto-derived
+    int8_t    pin_host                  = -1;      // --pin-host: -1 auto (pin when placement auto-derived), 0 off, 1 on
 };
 
 int32_t common_cpu_get_num_physical_cores();

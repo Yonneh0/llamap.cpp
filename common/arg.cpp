@@ -1515,6 +1515,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_THREADS"));
     add_opt(common_arg(
+        {"--pool-cores"}, "LIST",
+        "explicit CPU list for the pool workers, e.g. 0,2,4,6 or 2-14:2 (Strata-style override; default: derived from topology)",
+        [](common_params & params, const std::string & value) {
+            params.cpuparams.pool_cores = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--pin-host"}, "MODE",
+        "pin the main thread off the worker mask (auto: when placement is auto-derived [default]; on: always when derivable; off: never)",
+        [](common_params & params, const std::string & value) {
+            if (value == "auto")      { params.cpuparams.pin_host = -1; }
+            else if (value == "on")   { params.cpuparams.pin_host = 1; }
+            else if (value == "off")  { params.cpuparams.pin_host = 0; }
+            else {
+                throw std::invalid_argument(
+                    string_format("error: unknown value for --pin-host: '%s' (expected auto, on, or off)\n", value.c_str()));
+            }
+        }
+    ));
+    add_opt(common_arg(
         {"-tb", "--threads-batch"}, "N",
         "number of threads to use during batch and prompt processing (default: same as --threads)",
         [](common_params & params, int value) {

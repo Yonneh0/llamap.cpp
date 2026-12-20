@@ -228,16 +228,18 @@ static int cpu_count_math_cpus(int n_cpu) {
 //   * host-thread reservation rationale ("THE RESERVATION IS A FICTION UNLESS THE HOST IS ACTUALLY
 //     PUT THERE"): engine/include/strata/kernels/cpu/pool.hpp:150-176
 //
-// Calibration for MS-R1 (CIX CP8180, measured 2026-12-20 via sysfs): this board is a multi-tier
-// ARM SoC -- four distinct capacity/frequency tiers (cpu_capacity tracks cpuinfo_max_freq: a
-// 4-core ~2.5-2.6 GHz tier, then ~2.3, ~2.2, and a 4-core ~1.8 GHz tier), NOT the two-class
-// 8P+4E layout earlier hardware notes assumed. The portable principle from Strata is kept: keep
-// the slow tiers out of the DRAM-bound lockstep pool -- here that means pool = top capacity
-// cluster only, never a mixed-tier pool (a barrier-bound step runs at the slowest member).
-// Strata's E>P arithmetic is NOT carried over (it assumes a two-class x86 hybrid), and neither
-// are any of Strata's numbers -- their repo has no ARM big.LITTLE measurement at all
-// (docs/llama-cpp/strata-portability.md R1/R6/R7, section 0). Whether top-only beats a mixed
-// pool on this workload is an open measurement (perf-window arms, not assumed here).
+// Calibration for MS-R1 (CIX CP8180, measured 2026-12-20 via sysfs): five distinct
+// cpu_capacity values observed (1024/984/905/866/279), tracking cpuinfo_max_freq at
+// ~2.6/2.5/2.3/2.2/1.8 GHz -- an 8-core big band spanning 2.2-2.6 GHz (four frequency
+// points; the cluster-level 8P+4E reading holds, but the big band is not one frequency)
+// plus a 4-core 1.8 GHz little tier. The portable principle from Strata is kept: keep the
+// slow tier out of the DRAM-bound lockstep pool -- here that means pool = the top capacity
+// segment only, never a mixed-segment pool (a barrier-bound step runs at the slowest
+// member). Strata's E>P arithmetic is NOT carried over (it assumes a two-class x86 hybrid;
+// on this board it labelled the 905/866 big-band cores as E), and neither are any of
+// Strata's numbers -- their repo has no ARM big.LITTLE measurement at all
+// (docs/llama-cpp/strata-portability.md R1/R6/R7, section 0). Whether top-only beats mixed
+// is an open measurement (perf-window arms, not assumed here).
 //
 // Philosophy inherited from Strata (pool_plan.hpp:16-17): a configured count always runs as given;
 // recommend, never force.

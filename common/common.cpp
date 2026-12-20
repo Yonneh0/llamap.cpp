@@ -215,7 +215,7 @@ static int cpu_count_math_cpus(int n_cpu) {
 #endif // __x86_64__ && __linux__
 
 // --------------------------------------------------------------------------------------------------------------------
-// CPU pool sizing / placement policy â€” backport from Strata (github.com/Niko1221/Strata, MIT).
+// CPU pool sizing / placement policy -- backport from Strata (github.com/Niko1221/Strata, MIT).
 //
 // Provenance (all at Strata commit 1503ce9f, 2026-12-19):
 //   * worker-count policy + warn-never-force wording:
@@ -231,7 +231,7 @@ static int cpu_count_math_cpus(int n_cpu) {
 // Calibration for MS-R1 (CIX CP8180: 8x Cortex-A720 + 4x Cortex-A520, DRAM-bound lockstep pool):
 // E-cores are excluded from the worker pool. The portable principle is "exclude E-cores from the
 // DRAM-bound lockstep pool", calibrated by the measured t8-best, NOT by Strata's E>P formula (which
-// never fires on 8P+4E); Strata's own numbers are not carried over â€” their repo has no ARM
+// never fires on 8P+4E); Strata's own numbers are not carried over -- their repo has no ARM
 // big.LITTLE measurement at all (docs/llama-cpp/strata-portability.md R1/R6/R7, section 0).
 //
 // Philosophy inherited from Strata (pool_plan.hpp:16-17): a configured count always runs as given;
@@ -408,7 +408,7 @@ pool_topology detect_pool_topology() {
     if (!layout_ok) { return t; }                   // no reliable sysfs layout: fall back
 
     // pass 2: classify (PMU lists first, else capacity < 90% of max = E, Strata pool_plan.hpp:57-65)
-    // and keep one logical CPU per physical core (first allowed of each (pkg, core) â€” Strata #40).
+    // and keep one logical CPU per physical core (first allowed of each (pkg, core) -- Strata #40).
     std::vector<std::pair<long, long>> seen;
     for (const cpu_info & ci : infos) {
         bool is_e = false;
@@ -561,7 +561,7 @@ std::string format_cpu_list(const std::vector<int> & v) {
 
 // --- R6: host-thread reservation. The main thread (sampling/detok/HTTP between graph barriers)
 // is pinned off the worker mask so it stops stealing pool bandwidth (Strata pool.hpp:150-176).
-// Threads created afterwards inherit this affinity â€” that is why --pin-host off exists.
+// Threads created afterwards inherit this affinity -- that is why --pin-host off exists.
 void apply_host_pin(const common_cpu_params & cp, const pool_topology & topo,
                     const std::vector<int> & worker_cpus, bool placement_derived) {
     const bool pin = cp.pin_host == 1 || (cp.pin_host < 0 && placement_derived);
@@ -591,9 +591,9 @@ void apply_host_pin(const common_cpu_params & cp, const pool_topology & topo,
     CPU_SET(target, &s);
     if (pthread_setaffinity_np(pthread_self(), sizeof(s), &s) == 0) {
         COM_INF("pin-host: main thread pinned to CPU %d (off the worker mask); threads spawned "
-                 "later inherit this â€” use --pin-host off to disable\n", target);
+                 "later inherit this -- use --pin-host off to disable\n", target);
     } else {
-        COM_WRN("pin-host: pthread_setaffinity_np failed â€” continuing unpinned\n");
+        COM_WRN("pin-host: pthread_setaffinity_np failed for CPU %d -- continuing unpinned\n", target);
     }
 }
 
@@ -606,7 +606,7 @@ void apply_pool_placement_policy(common_cpu_params & cpuparams, bool threads_wer
     int max_cpu = -1;
     for (int c : topo.allowed) { max_cpu = std::max(max_cpu, c); }
     if (max_cpu >= GGML_MAX_N_THREADS) {
-        COM_WRN("pool policy: CPU id %d >= GGML_MAX_N_THREADS (%d) â€” placement left to the OS\n",
+        COM_WRN("pool policy: CPU id %d >= GGML_MAX_N_THREADS (%d) -- placement left to the OS\n",
                 max_cpu, GGML_MAX_N_THREADS);
         return;
     }
@@ -624,7 +624,7 @@ void apply_pool_placement_policy(common_cpu_params & cpuparams, bool threads_wer
         std::vector<int> list;
         std::string err;
         if (!parse_pool_cores_list(cpuparams.pool_cores, list, err)) {
-            COM_ERR("pool policy: --pool-cores '%s': %s â€” ignoring the list\n",
+            COM_ERR("pool policy: --pool-cores '%s': %s -- ignoring the list\n",
                     cpuparams.pool_cores.c_str(), err.c_str());
         } else {
             std::vector<int> dropped;
@@ -643,7 +643,7 @@ void apply_pool_placement_policy(common_cpu_params & cpuparams, bool threads_wer
             if (threads_were_auto) {
                 cpuparams.n_threads = (int32_t) workers.size();
             } else if ((int32_t) workers.size() != cpuparams.n_threads) {
-                COM_WRN("pool policy: --pool-cores lists %zu CPUs but -t %d â€” running as configured\n",
+                COM_WRN("pool policy: --pool-cores lists %zu CPUs but -t %d -- running as configured\n",
                         workers.size(), cpuparams.n_threads);
             }
         }

@@ -423,28 +423,27 @@ pool_topology detect_pool_topology() {
     // strata-portability.md R1). Intel PMU lists, when present, still take precedence (Strata
     // #798/#3262). One logical CPU per physical core (first allowed of each (pkg, core), #40).
     std::vector<std::pair<long, long>> seen;
-    // cluster assignment: greedy against descending cluster representatives, 2% tolerance
-    std::vector<long> reps;                      // cluster representative capacities, descending
-    std::vector<int>  cpu_cluster(infos.size(), -1);
-    for (size_t i = 0; i < infos.size(); ++i) {
-        const long cap = infos[i].cap;
-        if (cap <= 0) { cpu_cluster[i] = -2; continue; }   // unknown capacity: never in the pool
-        int best = -1;
-        for (size_t c = 0; c < reps.size(); ++c) {
-            if (std::llabs(cap - reps[c]) * 100 <= reps[c] * 2) { best = (int) c; break; }
+    // Cluster capacities by gap: distinct values descending, split where the relative drop
+    // exceeds 20%; the top segment is the pool. MS-R1's distinct values are {1024, 984, 905,
+    // 866, 279}: the only cliff is 866 -> 279 (241%), so the pool is the 8-core 2.2-2.6 GHz
+    // band -- which also matches the previously measured t8-best -- and the 1.8 GHz tier is
+    // excluded. Any split threshold between ~9% and ~240% partitions this board identically,
+    // so the choice is not tuning-sensitive here; 20% sits well inside that range.
+    std::vector<long> distinct;
+    for (const cpu_info & ci : infos) {
+        if (ci.cap > 0 &&
+            std::find(distinct.begin(), distinct.end(), ci.cap) == distinct.end()) {
+            distinct.push_back(ci.cap);
         }
-        if (best < 0) { reps.push_back(cap); cpu_cluster[i] = (int) reps.size() - 1; }
-        else          { cpu_cluster[i] = best; }
     }
-    // reps were collected in first-seen order; sort indices by capacity descending so cluster 0
-    // (the pool) is the fastest tier regardless of cpu enumeration order.
-    std::vector<int> order(reps.size());
-    for (size_t i = 0; i < order.size(); ++i) { order[i] = (int) i; }
-    std::sort(order.begin(), order.end(), [&](int a, int b) { return reps[a] > reps[b]; });
-    std::vector<int> remap(reps.size(), -1);
-    for (int new_id = 0; new_id < (int) order.size(); ++new_id) { remap[order[new_id]] = new_id; }
-    for (auto & c : cpu_cluster) { if (c >= 0) { c = remap[c]; } }
-    const int n_clusters = (int) reps.size();
+    std::sort(distinct.begin(), distinct.end(), std::greater<long>());
+    long pool_floor = distinct.empty() ? 0 : distinct.back();  // all-in when no cliff found
+    for (size_t i = 0; i + 1 < distinct.size(); ++i) {
+        if ((distinct[i] - distinct[i + 1]) * 100 > distinct[i] * 20) {
+            pool_floor = distinct[i];        // everything >= distinct[i] stays in the pool
+            break;
+        }
+    }
 
     for (size_t i = 0; i < infos.size(); ++i) {
         const cpu_info & ci = infos[i];
@@ -456,8 +455,10 @@ pool_topology detect_pool_topology() {
             else if (in(pmu_core))                { is_e = false; }
             else { is_e = (ci.cap > 0 && max_cap > 0 && ci.cap * 10 < max_cap * 9); }
         } else {
-            // top capacity cluster = P (the pool); everything else = E for placement purposes
-            is_e = (cpu_cluster[i] != 0);
+            // top capacity segment = P (the pool); everything below the cliff = E for
+            // placement purposes. Unknown capacity (<= 0) is excluded from the pool, never
+            // guessed into it.
+            is_e = (ci.cap <= 0) || (ci.cap < pool_floor);
         }
         const std::pair<long, long> key{ci.pkg, ci.core};
         const bool first_of_core =
@@ -471,10 +472,10 @@ pool_topology detect_pool_topology() {
             if (first_of_core) { t.p_cores.push_back(ci.cpu); }
         }
     }
-    // multi-tier means more than one capacity cluster among the allowed CPUs (unknown-capacity
-    // CPUs do not make a machine hybrid -- they are simply not pool material)
-    t.hybrid = (n_clusters > 1);
     t.known  = !t.p_cores.empty() || !t.e_cores.empty();
+    // hybrid == both classes populated: on the capacity path that means a cliff was found
+    // (multi-tier SoC); on the PMU path it means both Intel lists classified something.
+    t.hybrid = (t.p_phys > 0 && t.e_phys > 0);
     t.quota  = cgroup_cpu_quota();
     return t;
 }

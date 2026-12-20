@@ -10,6 +10,7 @@
 #include "ngram-map.h"
 #include "ngram-mod.h"
 #include "sampling.h"
+#include "spec_cost.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -199,6 +200,16 @@ struct common_speculative_impl {
     bool   adaptive    = false;
     double acc_len_ema = -1.0;
 
+    // Cost-model-driven depth choice (Strata backport, common/spec_cost.hpp): when calibrated via
+    // LLAMA_SPEC_COST_* env, choose() overrides the adaptive/static width -- including "speculate
+    // nothing" (k=0 -> plain decode block). Uncalibrated -> passthrough (k=-1) and the static /
+    // adaptive path above stands. Note: with multiple simultaneous sequences the observed round
+    // (last_round_k) is the most recent one drafted; single-sequence use (the bench workload) is
+    // exact, multi-seq feeding is approximate and bounded by the min-gain off-switch.
+    spec_depth_controller cost_ctrl;
+    int32_t last_round_k  = 0;    // depth drafted in the most recent round (for observe())
+    int32_t last_logged_k = -999; // depth last reported at LOG_INF (override events only)
+
     void note_acceptance(uint16_t n_accepted) {
         if (!adaptive) {
             return;
@@ -225,7 +236,8 @@ struct common_speculative_impl {
     int64_t t_draft_us  = 0; // total time spent in generating drafts in this implementation in microseconds.
     int64_t t_accept_us = 0; // total time spent in accumulation of this implementation in microseconds.
 
-    common_speculative_impl(common_speculative_type type, uint32_t n_seq, int32_t n_max) : type(type), n_seq(n_seq), n_max(n_max) {}
+    common_speculative_impl(common_speculative_type type, uint32_t n_seq, int32_t n_max)
+        : type(type), n_seq(n_seq), n_max(n_max), cost_ctrl(spec_depth_controller::from_env()) {}
 
     virtual ~common_speculative_impl() = default;
 
@@ -1724,7 +1736,19 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = adaptive_n_draft(params.n_min, params.n_max);
+            int32_t n_draft = adaptive_n_draft(params.n_min, params.n_max);
+            if (cost_ctrl.calibrated()) {
+                const spec_depth_choice ch = cost_ctrl.choose(params.n_min, params.n_max);
+                if (ch.k >= 0) {
+                    if (ch.k != last_logged_k) {
+                        LOG_INF("spec-cost: depth %d (expected %.2f tok/step, rate %.4f tok/ms) overrides adaptive width\n",
+                                ch.k, ch.expected_tokens, ch.rate);
+                        last_logged_k = ch.k;
+                    }
+                    n_draft = ch.k;
+                }
+            }
+            last_round_k = n_draft;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -3720,6 +3744,7 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
         }
 
         impl->note_acceptance(n_accepted);
+        impl->cost_ctrl.observe((int) impl->last_round_k, (int) n_accepted);
 
         impl->accept(seq_id, n_accepted, false);
         impl->n_call_accept++;

@@ -228,11 +228,16 @@ static int cpu_count_math_cpus(int n_cpu) {
 //   * host-thread reservation rationale ("THE RESERVATION IS A FICTION UNLESS THE HOST IS ACTUALLY
 //     PUT THERE"): engine/include/strata/kernels/cpu/pool.hpp:150-176
 //
-// Calibration for MS-R1 (CIX CP8180: 8x Cortex-A720 + 4x Cortex-A520, DRAM-bound lockstep pool):
-// E-cores are excluded from the worker pool. The portable principle is "exclude E-cores from the
-// DRAM-bound lockstep pool", calibrated by the measured t8-best, NOT by Strata's E>P formula (which
-// never fires on 8P+4E); Strata's own numbers are not carried over -- their repo has no ARM
-// big.LITTLE measurement at all (docs/llama-cpp/strata-portability.md R1/R6/R7, section 0).
+// Calibration for MS-R1 (CIX CP8180, measured 2026-12-20 via sysfs): this board is a multi-tier
+// ARM SoC -- four distinct capacity/frequency tiers (cpu_capacity tracks cpuinfo_max_freq: a
+// 4-core ~2.5-2.6 GHz tier, then ~2.3, ~2.2, and a 4-core ~1.8 GHz tier), NOT the two-class
+// 8P+4E layout earlier hardware notes assumed. The portable principle from Strata is kept: keep
+// the slow tiers out of the DRAM-bound lockstep pool -- here that means pool = top capacity
+// cluster only, never a mixed-tier pool (a barrier-bound step runs at the slowest member).
+// Strata's E>P arithmetic is NOT carried over (it assumes a two-class x86 hybrid), and neither
+// are any of Strata's numbers -- their repo has no ARM big.LITTLE measurement at all
+// (docs/llama-cpp/strata-portability.md R1/R6/R7, section 0). Whether top-only beats a mixed
+// pool on this workload is an open measurement (perf-window arms, not assumed here).
 //
 // Philosophy inherited from Strata (pool_plan.hpp:16-17): a configured count always runs as given;
 // recommend, never force.
@@ -242,7 +247,7 @@ namespace {
 
 struct pool_topology {
     bool known = false;              // sysfs gave a usable core layout
-    bool hybrid = false;             // P/E classification succeeded and both classes exist
+    bool hybrid = false;             // more than one capacity cluster (top cluster = the pool)
     std::vector<int> allowed;        // CPUs this process may run on (sched_getaffinity)
     std::vector<int> p_cores;        // one logical CPU per P physical core, in allowed order
     std::vector<int> e_cores;        // one logical CPU per E physical core, in allowed order
@@ -407,19 +412,52 @@ pool_topology detect_pool_topology() {
     }
     if (!layout_ok) { return t; }                   // no reliable sysfs layout: fall back
 
-    // pass 2: classify (PMU lists first, else capacity < 90% of max = E, Strata pool_plan.hpp:57-65)
-    // and keep one logical CPU per physical core (first allowed of each (pkg, core) -- Strata #40).
+    // pass 2: classify. Strata's binary P/E rule (hybrid_cpu_is_efficiency, pool_plan.hpp:57-65)
+    // assumes a two-class x86 hybrid. MS-R1's board is a multi-tier ARM SoC -- four distinct
+    // capacity/frequency tiers observed (cpu_capacity tracks cpuinfo_max_freq: ~2.6/2.5, 2.3,
+    // 2.2, 1.8 GHz classes) -- where the binary rule mislabels mid tiers as E and hands the pool
+    // the wrong cores. Portable principle instead: cluster CPUs by capacity, make the TOP cluster
+    // the lockstep pool, and never mix tiers inside it (a barrier-bound step runs at the slowest
+    // member, so a mixed pool is bounded by its worst tier; whether top-only beats mixed on this
+    // DRAM-bound workload is a measurement, deferred to the perf window -- arm list in
+    // strata-portability.md R1). Intel PMU lists, when present, still take precedence (Strata
+    // #798/#3262). One logical CPU per physical core (first allowed of each (pkg, core), #40).
     std::vector<std::pair<long, long>> seen;
-    for (const cpu_info & ci : infos) {
-        bool is_e = false;
+    // cluster assignment: greedy against descending cluster representatives, 2% tolerance
+    std::vector<long> reps;                      // cluster representative capacities, descending
+    std::vector<int>  cpu_cluster(infos.size(), -1);
+    for (size_t i = 0; i < infos.size(); ++i) {
+        const long cap = infos[i].cap;
+        if (cap <= 0) { cpu_cluster[i] = -2; continue; }   // unknown capacity: never in the pool
+        int best = -1;
+        for (size_t c = 0; c < reps.size(); ++c) {
+            if (std::llabs(cap - reps[c]) * 100 <= reps[c] * 2) { best = (int) c; break; }
+        }
+        if (best < 0) { reps.push_back(cap); cpu_cluster[i] = (int) reps.size() - 1; }
+        else          { cpu_cluster[i] = best; }
+    }
+    // reps were collected in first-seen order; sort indices by capacity descending so cluster 0
+    // (the pool) is the fastest tier regardless of cpu enumeration order.
+    std::vector<int> order(reps.size());
+    for (size_t i = 0; i < order.size(); ++i) { order[i] = (int) i; }
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return reps[a] > reps[b]; });
+    std::vector<int> remap(reps.size(), -1);
+    for (int new_id = 0; new_id < (int) order.size(); ++new_id) { remap[order[new_id]] = new_id; }
+    for (auto & c : cpu_cluster) { if (c >= 0) { c = remap[c]; } }
+    const int n_clusters = (int) reps.size();
+
+    for (size_t i = 0; i < infos.size(); ++i) {
+        const cpu_info & ci = infos[i];
+        bool is_e;
         if (pmu) {
             const auto in = [&](const std::vector<int> & v) {
                 return std::find(v.begin(), v.end(), ci.cpu) != v.end(); };
             if (in(pmu_atom) || in(pmu_lowpower)) { is_e = true; }
-            else if (in(pmu_core))               { is_e = false; }
+            else if (in(pmu_core))                { is_e = false; }
             else { is_e = (ci.cap > 0 && max_cap > 0 && ci.cap * 10 < max_cap * 9); }
         } else {
-            is_e = (ci.cap > 0 && max_cap > 0 && ci.cap * 10 < max_cap * 9);
+            // top capacity cluster = P (the pool); everything else = E for placement purposes
+            is_e = (cpu_cluster[i] != 0);
         }
         const std::pair<long, long> key{ci.pkg, ci.core};
         const bool first_of_core =
@@ -433,8 +471,10 @@ pool_topology detect_pool_topology() {
             if (first_of_core) { t.p_cores.push_back(ci.cpu); }
         }
     }
+    // multi-tier means more than one capacity cluster among the allowed CPUs (unknown-capacity
+    // CPUs do not make a machine hybrid -- they are simply not pool material)
+    t.hybrid = (n_clusters > 1);
     t.known  = !t.p_cores.empty() || !t.e_cores.empty();
-    t.hybrid = (t.p_phys > 0 && t.e_phys > 0);
     t.quota  = cgroup_cpu_quota();
     return t;
 }
@@ -450,14 +490,15 @@ int plan_pool_workers(const pool_topology & t, std::string & limit) {
     const int total_phys = t.p_phys + t.e_phys;
     int base;
     std::vector<std::string> why;
-    if (t.hybrid && t.e_phys > t.p_phys) {
-        // Strata's measured E-heavy rule (pool_plan.hpp:103-109): P-1 + E/2 workers.
-        base = std::max(1, t.p_phys - 1 + t.e_phys / 2);
-        why.push_back("Strata E>P rule: P-1 + E/2");
-    } else if (t.hybrid) {
-        // MS-R1 calibration: E-cores stay off the DRAM-bound lockstep pool (t8-best measured).
+    if (t.hybrid) {
+        // MS-R1 calibration + multi-tier finding: the pool is the top capacity cluster only.
+        // Strata's E-heavy arithmetic (pool_plan.hpp:103-109, "P-1 + E/2") is deliberately NOT
+        // carried over: it assumes a two-class x86 hybrid and, on this board's four-tier ARM
+        // SoC, produced a worker count inconsistent with the cores it could actually use.
+        // Mixing tiers in one lockstep pool is bounded by the slowest member, so top-tier-only
+        // is the safe default; top-only vs mixed is an open measurement (perf-window arm list).
         base = t.p_phys;
-        why.push_back("P-cores only (E-cores kept off the DRAM-bound lockstep pool)");
+        why.push_back("top capacity cluster only (mixed-tier lockstep runs at the slowest member)");
     } else {
         base = total_phys;
     }
@@ -683,9 +724,15 @@ void apply_pool_placement_policy(common_cpu_params & cpuparams, bool threads_wer
         mask_applied = true;
     }
 
-    COM_INF("pool: %d worker threads on logical CPUs %s (%s; %s)\n",
-             (int) workers.size(), format_cpu_list(workers).c_str(), limit.c_str(),
-             mask_applied ? "mask applied" : "user mask kept");
+    // postprocess_cpu_params runs once per role (main/batch/draft/draft-batch); the placement
+    // decision is identical each time -- announce it once, not four times.
+    static bool pool_logged = false;
+    if (!pool_logged) {
+        pool_logged = true;
+        COM_INF("pool: %d worker threads on logical CPUs %s (%s; %s)\n",
+                 (int) workers.size(), format_cpu_list(workers).c_str(), limit.c_str(),
+                 mask_applied ? "mask applied" : "user mask kept");
+    }
 
     if (!pin_done) {
         pin_done = true;

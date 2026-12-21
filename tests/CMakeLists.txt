@@ -433,6 +433,16 @@ if (TARGET cpp-httplib)
     endif()
 endif()
 
+
+# The speculative-depth cost model (common/spec_cost.cpp) includes nothing outside the standard
+# library, so it is compiled into the test directly: no llama, no ggml, no model file, no backend.
+# That is deliberate — the controller decides how deep to speculate on every round, and it was
+# shipped with a value-initialised ratio table that made it answer "never speculate" forever.
+# A check that needs hardware to run is not a check. See tests/test-spec-cost.cpp.
+llama_build(test-spec-cost.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../common/spec_cost.cpp  LINK Threads::Threads)
+target_include_directories(test-spec-cost PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../common)
+llama_test(test-spec-cost  LABEL behavior)
+
 # dummy executable - not installed
 get_filename_component(TEST_TARGET test-c.c NAME_WE)
 add_executable(${TEST_TARGET} test-c.c)

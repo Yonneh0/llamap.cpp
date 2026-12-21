@@ -34,15 +34,30 @@
 // may exceed this; candidates above it are not considered (the static/adaptive path still can).
 constexpr int SPEC_COST_K_MAX = 16;
 
+namespace spec_cost_detail {
+
+// Flat ratio table. The ratios MULTIPLY their terms, so "no information" must mean 1.0 — a
+// zero default silently deletes the dense and MoE costs of a verify round and prices it at
+// sync_ms alone (0 by default), which makes the baseline rate +inf and pins choose() at k = 0
+// forever. std::array value-initialises to 0.0 and has no "fill with 1" initialiser, hence
+// this helper. Kept as a free function so spec_cost_model stays an aggregate.
+inline std::array<double, SPEC_COST_K_MAX + 1> flat_ratios(void) {
+    std::array<double, SPEC_COST_K_MAX + 1> r;
+    r.fill(1.0);
+    return r;
+}
+
+}  // namespace spec_cost_detail
+
 struct spec_cost_model {
     // one-token dense (non-expert) verify pass, ms
     double dense_ms = 0.0;
     // verify cost multiplier by number of verified tokens n = k+1 (index n-1); 1.0 = flat
-    std::array<double, SPEC_COST_K_MAX + 1> dense_ratio{};
+    std::array<double, SPEC_COST_K_MAX + 1> dense_ratio = spec_cost_detail::flat_ratios();
     // single-token all-experts-miss CPU pass, ms (the MoE floor term)
     double cpu_all_miss_ms = 0.0;
     // distinct experts touched by n tokens, in units of one token's experts (index n-1); 1.0 = flat
-    std::array<double, SPEC_COST_K_MAX + 1> distinct_ratio{};
+    std::array<double, SPEC_COST_K_MAX + 1> distinct_ratio = spec_cost_detail::flat_ratios();
     // cost of each extra token routed to an already-missed expert, fraction of one read
     double extra_use_cost = 0.0;
     // fixed per-step synchronization overhead, ms

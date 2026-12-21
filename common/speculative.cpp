@@ -203,9 +203,16 @@ struct common_speculative_impl {
     // Cost-model-driven depth choice (Strata backport, common/spec_cost.hpp): when calibrated via
     // LLAMA_SPEC_COST_* env, choose() overrides the adaptive/static width -- including "speculate
     // nothing" (k=0 -> plain decode block). Uncalibrated -> passthrough (k=-1) and the static /
-    // adaptive path above stands. Note: with multiple simultaneous sequences the observed round
-    // (last_round_k) is the most recent one drafted; single-sequence use (the bench workload) is
-    // exact, multi-seq feeding is approximate and bounded by the min-gain off-switch.
+    // adaptive path above stands. The decision lives in draft_depth() below and is asked by
+    // draft_simple, ngram_mod, dflash, dspark and dflash2. It is NOT yet asked by eagle3, mtp and
+    // lilicorr: those size per-layer or anchor buffers from params.n_max, so honouring a smaller
+    // depth means reviewing that sizing, and doing it without a model on hand to run them would be
+    // an unverified edit. TODO(the three): wire draft_depth() after a build+run check with an
+    // eagle3/MTP model. Before this moved, the override was inline in dflash2 only, so any other
+    // spec type silently ignored the controller -- including every benchmark run made to date.
+    // Note: with multiple simultaneous sequences the observed round (last_round_k) is the most
+    // recent one drafted; single-sequence use (the bench workload) is exact, multi-seq feeding is
+    // approximate and bounded by the min-gain off-switch.
     spec_depth_controller cost_ctrl;
     int32_t last_round_k  = 0;    // depth drafted in the most recent round (for observe())
     int32_t last_logged_k = -999; // depth last reported at LOG_INF (override events only)
@@ -227,6 +234,29 @@ struct common_speculative_impl {
         const int32_t target = (int32_t) (acc_len_ema + 1.5);
         const int32_t lo     = std::max(n_min, 1);
         return std::min(std::max(target, lo), n_max);
+    }
+
+    // The single decision point for "how deep do I draft this round", asked by every
+    // implementation that can vary its depth. Precedence:
+    //     cost model (when calibrated)  >  adaptive width  >  configured static n_max
+    // k = 0 means "speculate nothing this round" and each caller handles it as a plain decode
+    // block (skip the block / return no drafts). Setting last_round_k here keeps observe()
+    // fed for every implementation, not just the one that used to own this logic.
+    int32_t draft_depth(int32_t n_min, int32_t n_max) {
+        int32_t n_draft = adaptive_n_draft(n_min, n_max);
+        if (cost_ctrl.calibrated()) {
+            const spec_depth_choice ch = cost_ctrl.choose(n_min, n_max);
+            if (ch.k >= 0) {
+                n_draft = ch.k;
+                if (ch.k != last_logged_k) {
+                    LOG_INF("spec-cost: depth %d (expected %.2f tok/step, rate %.4f tok/ms) overrides %s width\n",
+                            ch.k, ch.expected_tokens, ch.rate, adaptive ? "adaptive" : "static");
+                    last_logged_k = ch.k;
+                }
+            }
+        }
+        last_round_k = n_draft;
+        return n_draft;
     }
 
     // TODO: track performance of most recent calls
@@ -391,6 +421,14 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
         batch.clear();
 
+        // one depth decision for the whole round; this implementation then grows each sequence's
+        // draft one token at a time up to that ceiling (see the loop below)
+        const int32_t n_depth = draft_depth(params.n_min, params.n_max);
+        if (n_depth <= 0) {
+            // the controller priced every possible draft below a plain decode block
+            return;
+        }
+
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
@@ -475,7 +513,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if ((params.n_max <= (int) result.size()) ||
+                if ((n_depth <= (int) result.size()) ||
                     (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
@@ -1353,7 +1391,11 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = draft_depth(params.n_min, params.n_max);
+            if (n_draft <= 0) {
+                // no draft is cheaper than a block decoded to produce nothing
+                continue;
+            }
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -1562,7 +1604,11 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = draft_depth(params.n_min, params.n_max);
+            if (n_draft <= 0) {
+                // no draft is cheaper than a block decoded to produce nothing
+                continue;
+            }
             const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
 
             // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
@@ -1736,19 +1782,13 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            int32_t n_draft = adaptive_n_draft(params.n_min, params.n_max);
-            if (cost_ctrl.calibrated()) {
-                const spec_depth_choice ch = cost_ctrl.choose(params.n_min, params.n_max);
-                if (ch.k >= 0) {
-                    if (ch.k != last_logged_k) {
-                        LOG_INF("spec-cost: depth %d (expected %.2f tok/step, rate %.4f tok/ms) overrides adaptive width\n",
-                                ch.k, ch.expected_tokens, ch.rate);
-                        last_logged_k = ch.k;
-                    }
-                    n_draft = ch.k;
-                }
+            // the depth logic moved to common_speculative_impl::draft_depth() so that every
+            // implementation shares it; k = 0 now skips the block instead of decoding one mask
+            // to produce no draft
+            const int32_t n_draft = draft_depth(params.n_min, params.n_max);
+            if (n_draft <= 0) {
+                continue;
             }
-            last_round_k = n_draft;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -2721,13 +2761,21 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             sinfo.i_last = cur_len - n;
         }
 
-        result.resize(n + params.n_max);
+        // one depth decision per round, shared with the model-drafting implementations: the cost
+        // model prices a speculative round against a plain decode regardless of who drafts it
+        const int32_t n_depth = draft_depth(params.n_min, params.n_max);
+        if (n_depth <= 0) {
+            // the controller priced every possible draft below a plain decode block
+            return;
+        }
+
+        result.resize(n + n_depth);
         for (size_t i = 0; i < n - 1; ++i) {
             result[i] = prompt.at(cur_len - n + 1 + i);
         }
         result[n - 1] = dparams.id_last;
 
-        for (int i = 0; i < params.n_max; ++i) {
+        for (int i = 0; i < n_depth; ++i) {
             const llama_token token = mod.get(result.data() + i);
             if (token == common_ngram_mod::EMPTY) {
                 if (i < params.n_min) {

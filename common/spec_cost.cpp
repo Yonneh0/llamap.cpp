@@ -27,8 +27,20 @@ double spec_cost_model::step_ms(int k) const {
 spec_depth_controller::spec_depth_controller(spec_cost_model cost, double min_gain, double ema)
     : cost_(cost), min_gain_(min_gain), ema_(ema) {
     per_pos_.fill(0.5);
-    // calibrated iff the cost anchors that make step_ms meaningful are present
-    calibrated_ = cost_.dense_ms > 0.0 && cost_.cpu_all_miss_ms > 0.0 && cost_.draft_ms > 0.0;
+    // Calibrated means the model can PRICE a plain decode round, which is what every rate in
+    // choose() is divided by. Requiring dense_ms > 0 outright would reject dense models (no MoE
+    // term — cpu_all_miss_ms is legitimately 0 there), and requiring cpu_all_miss_ms > 0 rejects
+    // them too; what actually matters is that the anchors are finite, non-negative, and price
+    // the baseline strictly above zero. A baseline priced at 0 makes base_rate infinite, and no
+    // candidate can beat infinite, so the controller would answer "speculate nothing" forever.
+    const auto sane = [](double x) { return std::isfinite(x) && x >= 0.0; };
+    const double base_cost = cost_.step_ms(0);
+    calibrated_ = sane(cost_.dense_ms) && sane(cost_.cpu_all_miss_ms) && sane(cost_.draft_ms)
+               && sane(cost_.sync_ms) && sane(cost_.extra_use_cost)
+               && std::isfinite(base_cost) && base_cost > 0.0;
+    // policy knobs out of range would silently disable the off switch or freeze the learner
+    if (!(std::isfinite(min_gain_) && min_gain_ >= 0.0)) { min_gain_ = 0.05; }
+    if (!(std::isfinite(ema_)     && ema_ > 0.0 && ema_ <= 1.0)) { ema_ = 0.05; }
 }
 
 namespace {
@@ -37,21 +49,24 @@ bool env_double(const char * name, double & out) {
     if (s == nullptr || *s == '\0') { return false; }
     char * end = nullptr;
     const double v = std::strtod(s, &end);
-    if (end == s) { return false; }
+    // strtod accepts "nan" and "inf"; neither is a measurement. Treating them as calibration
+    // turns the cost model into NaN or infinity, which fails open as "never speculate".
+    if (end == s || !std::isfinite(v)) { return false; }
     out = v;
     return true;
 }
 void env_ratio_list(const char * name, std::array<double, SPEC_COST_K_MAX + 1> & out) {
     const char * s = std::getenv(name);
     if (s == nullptr || *s == '\0') { return; }   // keep the flat 1.0 defaults
-    out.fill(1.0);
     size_t i = 0;
     const char * p = s;
     while (*p != '\0' && i < out.size()) {
         char * end = nullptr;
         const double v = std::strtod(p, &end);
         if (end == p) { break; }
-        if (v > 0.0) { out[i++] = v; }
+        // a non-finite or non-positive entry is dropped rather than written: a ratio of 0 zeroes
+        // its term, and an infinite one poisons every rate downstream.
+        if (std::isfinite(v) && v > 0.0) { out[i++] = v; }
         p = end;
         while (*p == ',' || *p == ' ') { ++p; }
     }
@@ -92,21 +107,29 @@ spec_depth_choice spec_depth_controller::choose(int k_min, int k_max) const {
     none.k = -1;                      // passthrough: caller keeps its static/adaptive width
     if (!calibrated_) { return none; }
 
+    // Defensive re-check of the invariant calibrated_ establishes: if the baseline cannot be
+    // priced, no comparison below is meaningful and the static path is the safe answer.
+    const double base_cost = cost_.step_ms(0);
+    if (!std::isfinite(base_cost) || base_cost <= 0.0) { return none; }
+
     const int lo = std::max(1, std::min(k_min, SPEC_COST_K_MAX));
     const int hi = std::max(lo, std::min(k_max, SPEC_COST_K_MAX));
 
     // baseline: plain decoding (k = 0)
-    const double base_rate = 1.0 / cost_.step_ms(0);
+    const double base_rate = 1.0 / base_cost;
     spec_depth_choice best;
     best.k = 0;
     best.expected_tokens = 1.0;
     best.rate = base_rate;
 
     auto consider = [&](int k) {
-        const double rate = expected_tokens(per_pos_, k) / cost_.step_ms(k);
-        if (rate > best.rate) {
+        const double step = cost_.step_ms(k);
+        if (!std::isfinite(step) || step <= 0.0) { return; }
+        const double e = expected_tokens(per_pos_, k);
+        const double rate = e / step;
+        if (std::isfinite(rate) && rate > best.rate) {
             best.k = k;
-            best.expected_tokens = expected_tokens(per_pos_, k);
+            best.expected_tokens = e;
             best.rate = rate;
         }
     };
